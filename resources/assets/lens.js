@@ -97,7 +97,10 @@
       .replace(/'/g, "&#39;");
   }
 
-  const elapsed = (q) => Number(q?.elapsed_ms) || 0;
+  const elapsed = (q) => {
+    const ms = Number(q?.elapsed_ms);
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  };
 
   function formatMs(ms) {
     if (typeof ms !== "number" || Number.isNaN(ms)) return "0ms";
@@ -165,7 +168,7 @@
     if (bindings.some((b) => b?.value === null || b?.value === undefined)) {
       return null;
     }
-    return `${String(q.sql ?? "")}\x01${bindings.map((b) => String(b.value)).join("\0")}`;
+    return JSON.stringify([String(q.sql ?? ""), bindings.map((b) => String(b.value))]);
   }
 
   // Identical SQL run at least this many times with varying bindings is flagged as N+1.
@@ -175,7 +178,13 @@
 
   // Groups statements by SQL and returns the groups that look like N+1. Repeats with the same
   // SQL *and* bindings every time are exact duplicates instead, and are handled separately.
+  const nPlusOneCache = new WeakMap();
   function findNPlusOne(statements) {
+    if (!nPlusOneCache.has(statements)) nPlusOneCache.set(statements, detectNPlusOne(statements));
+    return nPlusOneCache.get(statements);
+  }
+
+  function detectNPlusOne(statements) {
     const groups = new Map();
     for (const q of statements) {
       if (typeof q?.sql !== "string" || !q.sql) continue;
@@ -208,6 +217,7 @@
       exact.set(key, entry);
     }
 
+    const hasDup = [...exact.values()].some((entry) => entry.count > 1);
     const needle = state.queryFilter.trim().toLowerCase();
     const firstIdx = new Map(); // group key -> index of its first statement
     const filtered = statements
@@ -221,7 +231,7 @@
         return { q, idx, dup, n1, group, stats: n1 || exact.get(key) };
       })
       .filter(({ q, dup, n1 }) => {
-        if (state.duplicatesOnly && !dup) return false;
+        if (state.duplicatesOnly && hasDup && !dup) return false;
         if (state.nPlusOneOnly && nPlusOne.size && !n1) return false;
         if (!needle) return true;
         const sql = String(q.sql ?? "").toLowerCase();
@@ -262,7 +272,7 @@
             .join("")}</div>`
         : "";
     const copyBtn = (idx) =>
-      `<button type="button" class="copy-btn" data-copy-idx="${idx}" title="Copy SQL">Copy</button>`;
+      `<button type="button" class="copy-btn" data-copy-idx="${idx}" title="Copy SQL" aria-live="polite">Copy</button>`;
 
     const renderRow = ({ q, idx }) => `
           <div class="q-row">
@@ -282,13 +292,14 @@
     const renderRun = (run, sameLocation, maxMs, isN1) => `
               <div class="q-run">
                 <span class="q-idx">${run.idx + 1}</span>
-                <span class="q-run-main">
+                <div class="q-run-main">
                   ${bindingsHtml(run.q)}
                   ${sameLocation ? "" : `<span class="q-loc mono">${esc(run.q.location)}</span>`}
+                  ${run.q.joined_transaction ? '<span class="badge">in transaction</span>' : ""}
                   ${isN1 && run.dup ? '<span class="badge warn">Duplicate</span>' : ""}
-                </span>
+                </div>
                 <svg class="q-bar" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect width="${Math.max(2, Math.round((elapsed(run.q) / maxMs) * 100))}" height="4" rx="2"/></svg>
-                <span class="q-run-ms mono">${formatMs(run.q.elapsed_ms)}</span>
+                <span class="q-run-ms mono">${formatMs(elapsed(run.q))}</span>
               </div>`;
 
     // One card per group of repeated queries: a count tile, the SQL once, a sparkline of the
@@ -301,22 +312,20 @@
       const id = `${state.selectedId}:${firstIdx.get(group)}`;
       const open = state.expandedGroups.has(id);
       const sameLocation = runs.every((r) => r.q.location === q.location);
-      const atLeastCount = `${isN1 ? atLeast : ""}${stats.count}`;
+      const atLeastCount = `${atLeast}${stats.count}`;
       const title = isN1
         ? `This query ran ${atLeast ? "at least " : ""}${stats.count} times, ${formatMs(stats.ms)} in total`
-        : `Same SQL and bindings ran ${stats.count} times, ${formatMs(stats.ms)} in total`;
+        : `Same SQL and bindings ran ${atLeast ? "at least " : ""}${stats.count} times, ${formatMs(stats.ms)} in total`;
       const label = `${atLeastCount} ${isN1 ? "N+1" : "duplicate"} queries, ${formatMs(stats.ms)} total: ${q.sql}`;
-      const maxMs = Math.max(...runs.map((r) => elapsed(r.q)), 0.001);
+      const maxMs = runs.reduce((max, r) => Math.max(max, elapsed(r.q)), 0.001);
       const bars = Math.min(runs.length, SPARK_BARS);
       const spark = Array.from({ length: bars }, (_, i) => {
         const bucket = runs.slice(
           Math.floor((i * runs.length) / bars),
           Math.floor(((i + 1) * runs.length) / bars),
         );
-        const h = Math.max(
-          2,
-          Math.round((Math.max(...bucket.map((r) => elapsed(r.q))) / maxMs) * 18),
-        );
+        const peak = bucket.reduce((max, r) => Math.max(max, elapsed(r.q)), 0);
+        const h = Math.max(2, Math.round((peak / maxMs) * 18));
         return `<rect x="${i * 5}" y="${20 - h}" width="3" height="${h}" rx="1"/>`;
       }).join("");
       const sub = [sameLocation ? esc(q.location) : "", `${esc(q.connection)} · ${esc(q.driver)}`]
@@ -335,7 +344,7 @@
               <span class="q-total" aria-hidden="true"><b>${formatMs(stats.ms)}</b><i>total</i></span>
               <span class="q-chevron" aria-hidden="true">›</span>
             </button>
-            <div class="q-runs"><div class="q-runs-clip"><div class="q-runs-panel">
+            <div class="q-runs"${open ? "" : " inert"}><div class="q-runs-clip"><div class="q-runs-panel">
               ${runs.map((run) => renderRun(run, sameLocation, maxMs, isN1)).join("")}
               <div class="q-runs-foot"><span class="q-run-note">${note}</span>${copyBtn(runs[0].idx)}</div>
             </div></div></div>
@@ -348,7 +357,7 @@
 
     const footer =
       hiddenCount > 0
-        ? `<div class="empty">Showing first ${MAX_RENDERED_QUERIES} of ${units.length} matching queries.</div>`
+        ? `<div class="empty">Showing first ${MAX_RENDERED_QUERIES} of ${units.length} results.</div>`
         : "";
     return rows + footer;
   }
@@ -550,7 +559,7 @@
   }
 
   const BASE_CSS = `
-    :host { all: initial; font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--lens-fg); font-size: 12px; }
+    :host { all: initial; direction: ltr; unicode-bidi: isolate; font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--lens-fg); font-size: 12px; }
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
     @media print { :host { display: none !important; } }
@@ -597,15 +606,16 @@
     .sep { opacity: 0.5; }
     .q-list { display: flex; flex-direction: column; gap: 6px; }
     .q-row { border: 1px solid var(--lens-border); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); }
-    .q-group { --grp-fg: var(--lens-err-fg); --grp-bg: var(--lens-err-bg); --grp-strong: var(--lens-err-strong); --ease: cubic-bezier(0.2, 0.8, 0.2, 1); border: 1px solid var(--lens-border); border-radius: 8px; background: var(--lens-bg-bar); overflow: hidden; transition: border-color 0.15s, background 0.15s; }
+    .q-group { --grp-fg: var(--lens-err-fg); --grp-bg: var(--lens-err-bg); --grp-strong: var(--lens-err-strong); --ease: cubic-bezier(0.2, 0.8, 0.2, 1); border: 1px solid var(--lens-border); border-radius: 8px; background: var(--lens-bg-bar); overflow: clip; transition: border-color 0.15s, background 0.15s; }
     .q-group.dup { --grp-fg: var(--lens-warn-fg); --grp-bg: var(--lens-warn-bg); --grp-strong: var(--lens-warn-strong); }
     .q-group:hover, .q-group.open { border-color: color-mix(in srgb, var(--grp-fg) 55%, var(--lens-border)); }
     .q-group-head { appearance: none; display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px 12px 8px 8px; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
     .q-group-head:hover { background: color-mix(in srgb, var(--grp-fg) 5%, transparent); }
+    .q-group.open .q-group-head { position: sticky; top: 0; z-index: 1; background: var(--lens-bg-bar); }
     .q-group-head:focus-visible { outline: 2px solid var(--grp-fg); outline-offset: -2px; }
-    .q-tile { flex: none; display: flex; flex-direction: column; align-items: center; justify-content: center; width: 44px; height: 40px; border-radius: 8px; background: var(--grp-bg); color: var(--grp-strong); line-height: 1.1; }
+    .q-tile { flex: none; display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 44px; height: 40px; padding: 0 6px; border-radius: 8px; background: var(--grp-bg); color: var(--grp-strong); line-height: 1.1; }
     .q-tile b { font: 700 14px ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .q-tile i { font-style: normal; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; opacity: 0.85; }
+    .q-tile i { font-style: normal; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
     .q-group-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
     .q-group-sub { font-size: 11px; color: var(--lens-fg-muted); overflow-wrap: anywhere; }
     .q-spark { flex: none; }
@@ -632,6 +642,7 @@
     .q-run-main { flex: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
     .q-run .bindings { margin: 0; padding: 0; }
     .q-run .q-loc { margin: 0; padding: 0; }
+    .q-run .badge.warn { color: var(--lens-warn-strong); }
     .q-bar { flex: none; width: 90px; height: 4px; border-radius: 2px; background: color-mix(in srgb, var(--grp-fg) 12%, transparent); }
     .q-bar rect { transform-box: fill-box; transform-origin: left; transform: scaleX(0); transition: transform 0.4s var(--ease) 0.08s; }
     .q-group.open .q-bar rect { transform: scaleX(1); }
@@ -639,6 +650,11 @@
     .q-runs-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0 2px; border-top: 1px solid color-mix(in srgb, var(--lens-border) 60%, transparent); }
     .q-run-note { font-size: 11px; color: var(--lens-fg-muted); }
     .q-group .q-sql { min-width: 0; }
+    @media (max-width: 420px) {
+      .q-group-head { flex-wrap: wrap; }
+      .q-group-main { flex-basis: calc(100% - 110px); }
+      .q-total { order: 5; flex-direction: row; align-items: baseline; gap: 4px; width: 100%; padding-left: 56px; }
+    }
     @media (max-width: 520px) {
       .q-spark { display: none; }
       .q-runs-panel { padding-left: 12px; }
@@ -1116,7 +1132,10 @@
       if (open) state.expandedGroups.add(group);
       target.closest(".q-group")?.classList.toggle("open", open);
       target.setAttribute("aria-expanded", String(open));
-      if (!open) target.focus?.(); // never leave focus inside the runs that just hid
+      // `inert` takes collapsed runs out of the tab order and a11y tree immediately, while the
+      // CSS height transition is still running; focus goes back to the header.
+      target.closest(".q-group")?.querySelector?.(".q-runs")?.toggleAttribute?.("inert", !open);
+      if (!open) target.focus?.();
       return;
     }
     if (action === "toggle-dups" || action === "toggle-n1") {
