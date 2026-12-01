@@ -52,10 +52,14 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: JS Syntax & Biome
         run: |
           node --check resources/assets/lens.js
-          npx --yes @biomejs/biome@2.6.9 check resources/assets/lens.js tests/lens_n_plus_one.test.mjs
+          npx --yes @biomejs/biome@2.6.9 check resources/assets/lens.js tests/*.mjs
 
       - name: JS Tests
         run: node --test tests/*.test.mjs

@@ -1,5 +1,5 @@
 // Regression tests for N+1 highlighting in the Queries panel of resources/assets/lens.js.
-// Run with `node --test tests/` (no dependencies). lens.js is a browser IIFE, so it is booted
+// Run with `node --test tests/*.test.mjs` (no dependencies). lens.js is a browser IIFE, so it is booted
 // unmodified inside a `vm` context with just enough DOM stubs to render the panel.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -75,7 +75,7 @@ async function boot(requests) {
         })),
       });
     }
-    const r = requests.find((req) => url === `/_lens/requests/${req.id}`);
+    const r = requests.find((req) => url === `/_lens/requests/${encodeURIComponent(req.id)}`);
     return json({ id: r.id, collectors: [{ id: "queries", data: r }] });
   };
 
@@ -116,9 +116,21 @@ async function boot(requests) {
       const button = stubElement();
       button.setAttribute("data-action", action);
       for (const [name, value] of Object.entries(attrs)) button.setAttribute(name, value);
-      button.closest = () => button;
+      // `closest` honours its selector, so the in-place toggle must find the real card.
+      const card = stubElement();
+      button.card = card;
+      button.closest = (selector) => (selector === ".q-group" ? card : button);
+      button.focus = () => {
+        button.focused = true;
+      };
       await shadow.listeners.click({ target: button });
       return button;
+    },
+    setFilter(value) {
+      const input = stubElement();
+      input.setAttribute("data-action", "filter-queries");
+      input.value = value;
+      shadow.listeners.input({ target: input });
     },
     async select(id) {
       shadow.listeners.change({ target: { id: "req-select", value: id } });
@@ -129,134 +141,256 @@ async function boot(requests) {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-const sql = (s, ms = 1) => ({ sql: s, elapsed_ms: ms, connection: "sqlite", driver: "sqlite" });
-const N1_SQL = 'select * from "posts" where "user_id" = ?';
-const nPlusOneRequest = {
-  id: "a",
-  statements: [
-    sql('select * from "users"'),
-    sql(N1_SQL, 1.5),
-    sql(N1_SQL, 1.5),
-    sql(N1_SQL, 1.5),
-    sql('select * from "tags"'),
-    sql('select * from "tags"'),
-  ],
-};
+// A captured statement; `values` become known bindings, `null` an opaque one.
+const q = (sqlText, { ms = 1, values = [], location = "src/app.rs:1" } = {}) => ({
+  sql: sqlText,
+  elapsed_ms: ms,
+  connection: "sqlite",
+  driver: "sqlite",
+  location,
+  bindings: values.map((value) => ({ type_name: "i64", value })),
+});
+const POSTS = 'select * from "posts" where "user_id" = ?';
+const repeat = (sqlText, n, options = (i) => ({ values: [String(i)] })) =>
+  Array.from({ length: n }, (_, i) => q(sqlText, options(i)));
 
 const count = (html, re) => (html.match(re) || []).length;
-// An N+1 group is one `q-group` card whose `q-run`s show only while expanded; other queries are `q-row`s.
-const n1Runs = (html) => count(html, /class="q-run"/g);
-const n1Groups = (html) => count(html, /class="q-group( open)?"/g);
-const allRows = (html) => count(html, /class="q-row"|class="q-group( dup)?( open)?"/g);
-const dupGroups = (html) => count(html, /class="q-group dup( open)?"/g);
+const runs = (html) => count(html, /class="q-run"/g);
+const cards = (html) => count(html, /class="q-group( dup)?( open)?"/g);
+const n1Cards = (html) => count(html, /class="q-group( open)?"/g);
+const dupCards = (html) => count(html, /class="q-group dup( open)?"/g);
+const plainRows = (html) => count(html, /class="q-row"/g);
+const groupId = (html) => html.match(/data-group="([^"]*)"/)?.[1];
 
-test("flags SQL repeated >= 3 times as N+1, but not pairs", async () => {
-  const { panel } = await boot([nPlusOneRequest]);
-  assert.equal(allRows(panel.innerHTML), 3);
-  assert.equal(n1Groups(panel.innerHTML), 1);
-  assert.equal(dupGroups(panel.innerHTML), 1, "the repeated pair is an exact-duplicate group");
-  assert.doesNotMatch(panel.innerHTML, /class="q-group open"/, "a group starts collapsed");
-  assert.match(panel.innerHTML, /<b>3×<\/b><i>N\+1<\/i>/);
-  assert.match(panel.innerHTML, /title="This query ran 3 times, 4\.50ms in total"/);
-  assert.match(panel.innerHTML, /data-action="toggle-n1" aria-pressed="false">3 N\+1 queries</);
+test("SQL repeated >= 3 times with varying bindings is an N+1 card; pairs stay plain rows", async () => {
+  const { panel } = await boot([
+    {
+      id: "a",
+      statements: [
+        q('select * from "users"'),
+        ...repeat(POSTS, 3, (i) => ({ ms: 1.5, values: [i] })),
+        ...repeat("select 2", 2),
+      ],
+    },
+  ]);
+  const html = panel.innerHTML;
+  assert.equal(n1Cards(html), 1);
+  assert.equal(plainRows(html), 3, "users + the two-run pair");
+  assert.equal(runs(html), 3);
+  assert.match(html, /<b>3×<\/b><i>N\+1<\/i>/);
+  assert.match(html, /title="This query ran 3 times, 4\.50ms in total"/);
+  assert.match(html, /aria-label="3 N\+1 queries, 4\.50ms total: select \* from &quot;posts&quot;/);
+  assert.match(html, /data-action="toggle-n1" aria-pressed="false">3 N\+1 queries</);
+  assert.doesNotMatch(html, /class="q-group open"/, "cards start collapsed");
 });
 
-test("a group expands in place and stays expanded across re-renders", async () => {
-  const lens = await boot([nPlusOneRequest]);
-  const group = { "data-group": `n1:${N1_SQL}` };
-  assert.equal(
-    n1Runs(lens.panel.innerHTML),
-    5,
-    "runs are always in the DOM so CSS can animate them",
-  );
-  assert.doesNotMatch(lens.panel.innerHTML, /class="q-group open"/);
+test("the same SQL and bindings every time is an exact-duplicate card, not N+1", async () => {
+  const same = (n) => repeat("select * from settings", n, () => ({ ms: 1, values: ["x"] }));
+  for (const n of [2, 5]) {
+    const { panel } = await boot([{ id: "a", statements: same(n) }]);
+    assert.equal(dupCards(panel.innerHTML), 1, `${n} runs`);
+    assert.equal(n1Cards(panel.innerHTML), 0, `${n} runs`);
+    assert.match(panel.innerHTML, new RegExp(`<b>${n}×</b><i>Dup</i>`));
+    assert.match(panel.innerHTML, new RegExp(`ran ${n} times, ${n}\\.00ms in total`));
+    assert.doesNotMatch(panel.innerHTML, /toggle-n1/);
+  }
+  const { panel } = await boot([{ id: "a", statements: repeat("select 1", 3, () => ({})) }]);
+  assert.equal(dupCards(panel.innerHTML), 1, "no bindings at all is an exact repeat too");
+});
 
-  const head = await lens.click("toggle-group", group);
-  assert.ok(head.classList.contains("open"), "the card gets the open class in place");
+test("opaque bindings can't be compared, so three runs are N+1", async () => {
+  const opaque = repeat("select * from t where id = ?", 3, () => ({ values: [null] }));
+  const { panel } = await boot([{ id: "a", statements: opaque }]);
+  assert.equal(n1Cards(panel.innerHTML), 1);
+  assert.equal(dupCards(panel.innerHTML), 0);
+});
+
+test("a query that is both N+1 and partly duplicated shows as N+1 and marks the repeats", async () => {
+  const statements = ["5", "5", "9"].map((v) => q(POSTS, { values: [v] }));
+  const { panel } = await boot([{ id: "a", statements }]);
+  assert.equal(n1Cards(panel.innerHTML), 1);
+  assert.equal(dupCards(panel.innerHTML), 0);
+  assert.equal(count(panel.innerHTML, />Duplicate</g), 2, "only the two identical runs");
+});
+
+test("truncated requests show the count as a lower bound (≥)", async () => {
+  const { panel } = await boot([{ id: "a", statements: repeat(POSTS, 3), truncated_count: 5 }]);
+  assert.match(panel.innerHTML, /<b>≥3×<\/b>/);
+  assert.match(panel.innerHTML, /ran at least 3 times/);
+});
+
+test("statements without SQL are never grouped", async () => {
+  const statements = [
+    ...Array(3).fill({}),
+    ...Array(3).fill({ sql: null }),
+    ...repeat("", 3, () => ({})),
+    // varying bindings, but still no SQL to group on
+    ...[1, 2, 3].map((value) => ({ bindings: [{ value }] })),
+  ];
+  const { panel } = await boot([{ id: "a", statements }]);
+  assert.equal(cards(panel.innerHTML), 0);
+  assert.equal(plainRows(panel.innerHTML), 12);
+  assert.doesNotMatch(panel.innerHTML, /toggle-n1/);
+});
+
+test("runs are in the DOM; toggling opens the card in place with a stable id", async () => {
+  const lens = await boot([{ id: "a", statements: repeat(POSTS, 3) }]);
+  const id = groupId(lens.panel.innerHTML);
+  assert.match(id, /^[\w-]+:\d+$/, "a safe token, never raw SQL");
+  assert.equal(runs(lens.panel.innerHTML), 3, "always rendered so CSS can animate them");
+
+  const head = await lens.click("toggle-group", { "data-group": id });
+  assert.ok(head.card.classList.contains("open"), "the card (not the button) gets `open`");
   assert.equal(head.getAttribute("aria-expanded"), "true");
 
-  await lens.click("toggle-n1"); // any re-render keeps the group open
+  await lens.click("toggle-n1"); // any re-render keeps it open
   assert.match(lens.qList.innerHTML, /class="q-group open"/);
+  assert.match(lens.qList.innerHTML, /aria-expanded="true"/);
 
-  const closed = await lens.click("toggle-group", group);
-  assert.ok(!closed.classList.contains("open"));
+  const closed = await lens.click("toggle-group", { "data-group": id });
+  assert.ok(!closed.card.classList.contains("open"));
   assert.equal(closed.getAttribute("aria-expanded"), "false");
+  assert.ok(closed.focused, "focus moves back to the header on collapse");
 });
-test("exact duplicates stack into an expandable orange card, different bindings do not", async () => {
-  const bound = (query, value) => ({ ...sql(query), bindings: [{ value }] });
-  const users = "select * from users where id = ?";
+
+test("group ids survive the HTML attribute round trip for awkward SQL and bindings", async () => {
+  const awkward = [
+    ...repeat("select \"a\"\r\n from 't' where a = ? and b = ? <&>", 3, (i) => ({
+      values: [i, "x\0y"],
+    })),
+    ...repeat("select 1 where a = ? and b = ?", 2, () => ({ values: ["1", "2"] })),
+  ];
+  const lens = await boot([{ id: "a", statements: awkward }]);
+  const ids = [...lens.panel.innerHTML.matchAll(/data-group="([^"]*)"/g)].map((m) => m[1]);
+  assert.equal(ids.length, 2);
+  for (const id of ids) assert.match(id, /^[\w-]+:\d+$/);
+
+  for (const id of ids) await lens.click("toggle-group", { "data-group": id });
+  lens.setFilter(""); // re-render
+  assert.equal(count(lens.qList.innerHTML, /class="q-group( dup)? open"/g), 2, "both stay open");
+});
+
+test("filters shrink the listed runs but the tile and total still describe the whole group", async () => {
+  const statements = [
+    q(POSTS, { values: ["1"], location: "a.rs:1" }),
+    q(POSTS, { values: ["2"], location: "b.rs:2" }),
+    q(POSTS, { values: ["3"], location: "b.rs:2" }),
+  ];
+  const lens = await boot([{ id: "a", statements }]);
+  lens.setFilter("b.rs");
+  const html = lens.qList.innerHTML;
+  assert.equal(runs(html), 2);
+  assert.match(html, /<b>3×<\/b>/);
+  assert.match(html, /Showing 2 of 3 runs/);
+});
+
+test("a group split by the render cap does not hide distinct queries", async () => {
+  const statements = [...repeat(POSTS, 600), q("select distinct_one")];
+  const { panel } = await boot([{ id: "a", statements }]);
+  assert.equal(n1Cards(panel.innerHTML), 1);
+  assert.equal(runs(panel.innerHTML), 600, "all runs live inside the one card");
+  assert.match(panel.innerHTML, /select distinct_one/);
+  assert.doesNotMatch(panel.innerHTML, /Showing first/);
+
+  const many = Array.from({ length: 600 }, (_, i) => q(`select ${i}`));
+  const capped = await boot([{ id: "a", statements: many }]);
+  assert.equal(plainRows(capped.panel.innerHTML), 500);
+  assert.match(capped.panel.innerHTML, /Showing first 500 of 600 matching queries/);
+});
+
+test("the sparkline buckets long groups so it still covers every run", async () => {
+  const bars = (html) => count(html, /<rect x=/g);
+  const long = await boot([{ id: "a", statements: repeat(POSTS, 30) }]);
+  assert.equal(bars(long.panel.innerHTML), 12);
+  const short = await boot([{ id: "a", statements: repeat(POSTS, 4) }]);
+  assert.equal(bars(short.panel.innerHTML), 4);
+
+  const spike = repeat(POSTS, 30, (i) => ({ ms: i === 29 ? 30 : 1, values: [i] }));
+  const html = (await boot([{ id: "a", statements: spike }])).panel.innerHTML;
+  const heights = [...html.matchAll(/<rect x="\d+" y="\d+" width="3" height="(\d+)"/g)].map(
+    (m) => +m[1],
+  );
+  assert.equal(heights.at(-1), 18, "the slowest run in the last bucket is full height");
+  assert.ok(heights.slice(0, -1).every((h) => h < 18));
+});
+
+test("one location is shown once in the header; differing locations are shown per run", async () => {
+  const same = await boot([{ id: "a", statements: repeat(POSTS, 3) }]);
+  assert.equal(count(same.panel.innerHTML, /src\/app\.rs:1/g), 1);
+  const mixed = await boot([
+    { id: "a", statements: repeat(POSTS, 3, (i) => ({ values: [i], location: `f${i}.rs:1` })) },
+  ]);
+  for (const f of ["f0.rs:1", "f1.rs:1", "f2.rs:1"])
+    assert.match(mixed.panel.innerHTML, new RegExp(f));
+});
+
+test("every user-controlled value is escaped", async () => {
+  const evil = "<img src=x onerror=alert(1)>";
+  const statements = repeat(`select '${evil}' as "q"`, 3, (i) => ({
+    values: [evil + i],
+    location: `${evil}:${i}`,
+  })).map((s) => ({ ...s, connection: evil, driver: `"${evil}` }));
+  const { panel } = await boot([{ id: "a", statements }]);
+  assert.doesNotMatch(panel.innerHTML, /<img/);
+  assert.doesNotMatch(panel.innerHTML, /onerror=alert\(1\)>/);
+  assert.match(panel.innerHTML, /&lt;img src=x onerror=alert\(1\)&gt;/);
+});
+
+test("a hostile request id cannot break out of the data-group attribute", async () => {
+  const id = 'a"onmouseover="alert(1)';
+  const { panel } = await boot([{ id, statements: repeat(POSTS, 3) }]);
+  assert.doesNotMatch(panel.innerHTML, /data-group="[^"]*"onmouseover/);
+  assert.match(panel.innerHTML, /data-group="a&quot;onmouseover=&quot;alert\(1\):0"/);
+});
+
+test("accessible name replaces the visual fragments; copy button is one per group", async () => {
+  const { panel } = await boot([{ id: "a", statements: repeat(POSTS, 3) }]);
+  const html = panel.innerHTML;
+  assert.match(html, /class="q-tile"[^>]*aria-hidden="true"/);
+  assert.equal(count(html, /data-copy-idx=/g), 1, "no copy button per run");
+});
+
+test("toggle-n1 filters to N+1 cards and back", async () => {
   const lens = await boot([
     {
       id: "a",
       statements: [
-        bound(users, "1"),
-        bound(users, "1"),
-        bound("select * from tags where id = ?", "1"),
+        q("select 1"),
+        ...repeat(POSTS, 3),
+        ...repeat("select 2", 3, () => ({ values: ["z"] })),
       ],
     },
   ]);
-  assert.equal(dupGroups(lens.panel.innerHTML), 1);
-  assert.match(lens.panel.innerHTML, /<b>2×<\/b><i>Dup<\/i>/);
-  assert.equal(allRows(lens.panel.innerHTML), 2, "one duplicate card plus the distinct query");
-  assert.equal(n1Groups(lens.panel.innerHTML), 0);
-
-  const head = await lens.click("toggle-group", {
-    "data-group": "dup:select * from users where id = ?\x011",
-  });
-  assert.ok(head.classList.contains("open"));
-  assert.equal(n1Runs(lens.panel.innerHTML), 2);
-});
-
-test("no N+1 badge or summary button below the threshold", async () => {
-  const { panel } = await boot([{ id: "a", statements: nPlusOneRequest.statements.slice(0, 3) }]);
-  assert.equal(n1Groups(panel.innerHTML), 0);
-  assert.doesNotMatch(panel.innerHTML, /toggle-n1|N\+1/);
-});
-
-test("truncated requests show the count as a lower bound (≥)", async () => {
-  const { panel } = await boot([{ ...nPlusOneRequest, truncated_count: 5 }]);
-  assert.match(panel.innerHTML, /<b>≥3×<\/b>/);
-  assert.match(panel.innerHTML, /title="This query ran at least 3 times/);
-});
-
-test("missing, null or empty SQL is never grouped as N+1", async () => {
-  const statements = [
-    {},
-    {},
-    {},
-    { sql: null },
-    { sql: null },
-    { sql: null },
-    sql(""),
-    sql(""),
-    sql(""),
-  ];
-  const { panel } = await boot([{ id: "a", statements }]);
-  assert.equal(allRows(panel.innerHTML), 9);
-  assert.equal(n1Groups(panel.innerHTML), 0);
-  assert.doesNotMatch(panel.innerHTML, /toggle-n1/);
-});
-
-test("toggle-n1 filters rows to N+1 queries and back", async () => {
-  const lens = await boot([nPlusOneRequest]);
   const on = await lens.click("toggle-n1");
   assert.equal(on.getAttribute("aria-pressed"), "true");
-  assert.equal(allRows(lens.qList.innerHTML), 1);
-  assert.equal(n1Groups(lens.qList.innerHTML), 1);
+  assert.equal(n1Cards(lens.qList.innerHTML), 1);
+  assert.equal(dupCards(lens.qList.innerHTML), 0);
+  assert.equal(plainRows(lens.qList.innerHTML), 0);
+  await lens.click("toggle-n1");
+  assert.equal(cards(lens.qList.innerHTML), 2);
+  assert.equal(plainRows(lens.qList.innerHTML), 1);
+});
 
-  const off = await lens.click("toggle-n1");
-  assert.equal(off.getAttribute("aria-pressed"), "false");
-  assert.equal(allRows(lens.qList.innerHTML), 3);
+test("toggle-dups keeps only exact repeats, and combines with the N+1 filter", async () => {
+  const statements = [
+    q("select 1"),
+    ...repeat(POSTS, 3),
+    ...repeat("select 2", 3, () => ({ values: ["z"] })),
+  ];
+  const lens = await boot([{ id: "a", statements }]);
+  await lens.click("toggle-dups");
+  assert.equal(dupCards(lens.qList.innerHTML), 1);
+  assert.equal(n1Cards(lens.qList.innerHTML), 0);
+  assert.equal(plainRows(lens.qList.innerHTML), 0);
+  await lens.click("toggle-n1");
+  assert.match(lens.qList.innerHTML, /No queries match/, "no run is both");
 });
 
 test("an active N+1 filter does not hide everything on a request without N+1", async () => {
-  const clean = {
-    id: "b",
-    statements: [sql('select * from "users"'), sql('select * from "tags"')],
-  };
-  const lens = await boot([nPlusOneRequest, clean]);
+  const clean = { id: "b", statements: [q("select 1"), q("select 2")] };
+  const lens = await boot([{ id: "a", statements: repeat(POSTS, 3) }, clean]);
   await lens.click("toggle-n1");
   await lens.select("b");
-  assert.equal(allRows(lens.panel.innerHTML), 2);
+  assert.equal(plainRows(lens.panel.innerHTML), 2);
   assert.doesNotMatch(lens.panel.innerHTML, /toggle-n1/);
 });

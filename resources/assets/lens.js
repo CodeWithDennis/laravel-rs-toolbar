@@ -168,21 +168,26 @@
     return `${String(q.sql ?? "")}\x01${bindings.map((b) => String(b.value)).join("\0")}`;
   }
 
-  // Statements with identical SQL repeated at least this many times are flagged as N+1.
+  // Identical SQL run at least this many times with varying bindings is flagged as N+1.
   const N_PLUS_ONE_THRESHOLD = 3;
+  // Sparkline bars per group; longer groups are bucketed so the bars still cover every run.
+  const SPARK_BARS = 12;
 
-  // Groups statements by SQL and returns the groups that repeat enough to look like N+1.
+  // Groups statements by SQL and returns the groups that look like N+1. Repeats with the same
+  // SQL *and* bindings every time are exact duplicates instead, and are handled separately.
   function findNPlusOne(statements) {
     const groups = new Map();
     for (const q of statements) {
       if (typeof q?.sql !== "string" || !q.sql) continue;
-      const group = groups.get(q.sql) || { count: 0, ms: 0 };
+      const group = groups.get(q.sql) || { count: 0, ms: 0, keys: new Set() };
       group.count += 1;
       group.ms += elapsed(q);
+      group.keys.add(queryKey(q));
       groups.set(q.sql, group);
     }
     for (const [sql, group] of groups) {
-      if (group.count < N_PLUS_ONE_THRESHOLD) groups.delete(sql);
+      const identical = group.keys.size === 1 && !group.keys.has(null);
+      if (group.count < N_PLUS_ONE_THRESHOLD || identical) groups.delete(sql);
     }
     return groups;
   }
@@ -192,21 +197,28 @@
     const nPlusOne = findNPlusOne(statements);
     // Lens stops capturing past its limit, so a truncated request may have run more.
     const atLeast = Number(data?.truncated_count ?? 0) > 0 ? "≥" : "";
-    const exactCounts = new Map();
+    // Exact repeats (same SQL and bindings): how often, and how long they took in total.
+    const exact = new Map();
     for (const q of statements) {
       const key = queryKey(q);
-      if (key !== null) exactCounts.set(key, (exactCounts.get(key) || 0) + 1);
+      if (key === null) continue;
+      const entry = exact.get(key) || { count: 0, ms: 0 };
+      entry.count += 1;
+      entry.ms += elapsed(q);
+      exact.set(key, entry);
     }
 
     const needle = state.queryFilter.trim().toLowerCase();
+    const firstIdx = new Map(); // group key -> index of its first statement
     const filtered = statements
       .map((q, idx) => {
         const key = queryKey(q);
-        const dup = key !== null && (exactCounts.get(key) || 0) > 1;
+        const dup = key !== null && exact.get(key).count > 1;
         const n1 = nPlusOne.get(q.sql);
         // Repeats of the same N+1 or exact-duplicate query collapse into one card.
         const group = n1 ? `n1:${q.sql}` : dup && q.sql ? `dup:${key}` : null;
-        return { q, idx, dup, n1, group };
+        if (group && !firstIdx.has(group)) firstIdx.set(group, idx);
+        return { q, idx, dup, n1, group, stats: n1 || exact.get(key) };
       })
       .filter(({ q, dup, n1 }) => {
         if (state.duplicatesOnly && !dup) return false;
@@ -221,8 +233,21 @@
       return '<div class="empty">No queries match the current filter.</div>';
     }
 
-    const visible = filtered.slice(0, MAX_RENDERED_QUERIES);
-    const hiddenCount = filtered.length - visible.length;
+    // A group's runs collect under its first appearance; the render cap counts cards, not runs.
+    const byGroup = new Map();
+    const units = [];
+    for (const item of filtered) {
+      if (!item.group) {
+        units.push(item);
+      } else if (byGroup.has(item.group)) {
+        byGroup.get(item.group).push(item);
+      } else {
+        byGroup.set(item.group, [item]);
+        units.push(byGroup.get(item.group));
+      }
+    }
+    const visible = units.slice(0, MAX_RENDERED_QUERIES);
+    const hiddenCount = units.length - visible.length;
 
     const bindingsHtml = (q) =>
       Array.isArray(q.bindings) && q.bindings.length
@@ -254,76 +279,76 @@
             <div class="q-loc mono">${esc(q.location)}${q.joined_transaction ? " · in transaction" : ""}</div>
           </div>`;
 
-    // One card per group of repeated queries: a count tile, the SQL once, a sparkline of the
-    // run durations, and the individual runs on expand.
-    // N+1 groups (same SQL, different bindings) are red; exact duplicates are orange.
-    const renderGroup = (id, runs) => {
-      const { q, n1 } = runs[0];
-      const isN1 = id.startsWith("n1:");
-      const open = state.expandedGroups.has(id);
-      const sameLocation = runs.every((r) => r.q.location === q.location);
-      const totalMs = isN1 ? n1.ms : runs.reduce((sum, r) => sum + elapsed(r.q), 0);
-      const count = isN1 ? n1.count : runs.length;
-      const title = isN1
-        ? `This query ran ${atLeast ? "at least " : ""}${count} times, ${formatMs(totalMs)} in total`
-        : `Same SQL and bindings ran ${count} times, ${formatMs(totalMs)} in total`;
-      const maxMs = Math.max(...runs.map((r) => elapsed(r.q)), 0.001);
-      const spark = runs
-        .slice(0, 12)
-        .map((r, i) => {
-          const h = Math.max(2, Math.round((elapsed(r.q) / maxMs) * 18));
-          return `<rect x="${i * 5}" y="${20 - h}" width="3" height="${h}" rx="1"/>`;
-        })
-        .join("");
-      const sub = [sameLocation ? esc(q.location) : "", `${esc(q.connection)} · ${esc(q.driver)}`]
-        .filter(Boolean)
-        .join(" · ");
-      return `
-          <div class="q-group${isN1 ? "" : " dup"}${open ? " open" : ""}">
-            <button type="button" class="q-group-head" data-action="toggle-group" data-group="${esc(id)}" aria-expanded="${open}" title="Show or hide ${runs.length} runs">
-              <span class="q-tile" title="${title}"><b>${isN1 ? atLeast : ""}${count}×</b><i>${isN1 ? "N+1" : "Dup"}</i></span>
-              <span class="q-group-main">
-                <code class="q-sql">${esc(q.sql)}</code>
-                <span class="q-group-sub mono">${sub}</span>
-              </span>
-              <svg class="q-spark" width="${Math.min(runs.length, 12) * 5 - 2}" height="20" aria-hidden="true">${spark}</svg>
-              <span class="q-total"><b>${formatMs(totalMs)}</b><i>total</i></span>
-              <span class="q-chevron" aria-hidden="true">›</span>
-            </button>
-            <div class="q-runs"><div class="q-runs-clip"><div class="q-runs-panel">${runs.map((run) => renderRun(run, sameLocation, maxMs)).join("")}</div></div></div>
-          </div>`;
-    };
-
-    const renderRun = (run, sameLocation, maxMs) => `
+    const renderRun = (run, sameLocation, maxMs, isN1) => `
               <div class="q-run">
                 <span class="q-idx">${run.idx + 1}</span>
                 <span class="q-run-main">
                   ${bindingsHtml(run.q)}
                   ${sameLocation ? "" : `<span class="q-loc mono">${esc(run.q.location)}</span>`}
+                  ${isN1 && run.dup ? '<span class="badge warn">Duplicate</span>' : ""}
                 </span>
                 <svg class="q-bar" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect width="${Math.max(2, Math.round((elapsed(run.q) / maxMs) * 100))}" height="4" rx="2"/></svg>
                 <span class="q-run-ms mono">${formatMs(run.q.elapsed_ms)}</span>
-                ${copyBtn(run.idx)}
               </div>`;
 
-    // A group's runs collect under its first appearance in the list.
-    const groups = new Map();
-    for (const item of visible) {
-      if (!item.group) continue;
-      if (!groups.has(item.group)) groups.set(item.group, []);
-      groups.get(item.group).push(item);
-    }
+    // One card per group of repeated queries: a count tile, the SQL once, a sparkline of the
+    // run durations, and the individual runs on expand. The tile and total always describe the
+    // whole group; the runs listed are the ones that match the current filters.
+    // N+1 (same SQL, varying bindings) is red; exact duplicates (same SQL and bindings) are orange.
+    const renderGroup = (runs) => {
+      const { q, group, stats } = runs[0];
+      const isN1 = group.startsWith("n1:");
+      const id = `${state.selectedId}:${firstIdx.get(group)}`;
+      const open = state.expandedGroups.has(id);
+      const sameLocation = runs.every((r) => r.q.location === q.location);
+      const atLeastCount = `${isN1 ? atLeast : ""}${stats.count}`;
+      const title = isN1
+        ? `This query ran ${atLeast ? "at least " : ""}${stats.count} times, ${formatMs(stats.ms)} in total`
+        : `Same SQL and bindings ran ${stats.count} times, ${formatMs(stats.ms)} in total`;
+      const label = `${atLeastCount} ${isN1 ? "N+1" : "duplicate"} queries, ${formatMs(stats.ms)} total: ${q.sql}`;
+      const maxMs = Math.max(...runs.map((r) => elapsed(r.q)), 0.001);
+      const bars = Math.min(runs.length, SPARK_BARS);
+      const spark = Array.from({ length: bars }, (_, i) => {
+        const bucket = runs.slice(
+          Math.floor((i * runs.length) / bars),
+          Math.floor(((i + 1) * runs.length) / bars),
+        );
+        const h = Math.max(
+          2,
+          Math.round((Math.max(...bucket.map((r) => elapsed(r.q))) / maxMs) * 18),
+        );
+        return `<rect x="${i * 5}" y="${20 - h}" width="3" height="${h}" rx="1"/>`;
+      }).join("");
+      const sub = [sameLocation ? esc(q.location) : "", `${esc(q.connection)} · ${esc(q.driver)}`]
+        .filter(Boolean)
+        .join(" · ");
+      const note = runs.length < stats.count ? `Showing ${runs.length} of ${stats.count} runs` : "";
+      return `
+          <div class="q-group${isN1 ? "" : " dup"}${open ? " open" : ""}">
+            <button type="button" class="q-group-head" data-action="toggle-group" data-group="${esc(id)}" aria-expanded="${open}" aria-label="${esc(label)}" title="Show or hide ${runs.length} runs">
+              <span class="q-tile" title="${title}" aria-hidden="true"><b>${atLeastCount}×</b><i>${isN1 ? "N+1" : "Dup"}</i></span>
+              <span class="q-group-main">
+                <code class="q-sql">${esc(q.sql)}</code>
+                <span class="q-group-sub mono">${sub}</span>
+              </span>
+              <svg class="q-spark" width="${bars * 5 - 2}" height="20" aria-hidden="true">${spark}</svg>
+              <span class="q-total" aria-hidden="true"><b>${formatMs(stats.ms)}</b><i>total</i></span>
+              <span class="q-chevron" aria-hidden="true">›</span>
+            </button>
+            <div class="q-runs"><div class="q-runs-clip"><div class="q-runs-panel">
+              ${runs.map((run) => renderRun(run, sameLocation, maxMs, isN1)).join("")}
+              <div class="q-runs-foot"><span class="q-run-note">${note}</span>${copyBtn(runs[0].idx)}</div>
+            </div></div></div>
+          </div>`;
+    };
+
     const rows = visible
-      .map((item) => {
-        if (!item.group) return renderRow(item);
-        const runs = groups.get(item.group);
-        return runs[0] === item ? renderGroup(item.group, runs) : "";
-      })
+      .map((unit) => (Array.isArray(unit) ? renderGroup(unit) : renderRow(unit)))
       .join("");
 
     const footer =
       hiddenCount > 0
-        ? `<div class="empty">Showing first ${MAX_RENDERED_QUERIES} of ${filtered.length} matching queries.</div>`
+        ? `<div class="empty">Showing first ${MAX_RENDERED_QUERIES} of ${units.length} matching queries.</div>`
         : "";
     return rows + footer;
   }
@@ -505,7 +530,7 @@
           --lens-shadow-pill: 0 10px 28px rgba(0,0,0,0.55), 0 2px 8px rgba(0,0,0,0.38), inset 0 1px 0 rgba(255,255,255,0.07);
           --lens-shadow-bar: 0 -12px 32px rgba(0,0,0,0.5), 0 -2px 10px rgba(0,0,0,0.32);
           --lens-ok-bg: rgba(34,197,94,0.14); --lens-ok-fg: #4ade80;
-          --lens-warn-bg: rgba(245,158,11,0.14); --lens-warn-fg: #fbbf24;
+          --lens-warn-bg: rgba(245,158,11,0.14); --lens-warn-fg: #fbbf24; --lens-warn-strong: #fbbf24; --lens-err-strong: #f87171;
           --lens-err-bg: rgba(239,68,68,0.14); --lens-err-fg: #f87171;
           --lens-info-bg: rgba(59,130,246,0.14); --lens-info-fg: #60a5fa;
           --lens-span-fg: #a78bfa;
@@ -517,7 +542,7 @@
           --lens-shadow-pill: 0 8px 24px rgba(0,0,0,0.12), 0 2px 6px rgba(0,0,0,0.08);
           --lens-shadow-bar: 0 -8px 24px rgba(0,0,0,0.1), 0 -2px 6px rgba(0,0,0,0.06);
           --lens-ok-bg: rgba(22,163,74,0.12); --lens-ok-fg: #15803d;
-          --lens-warn-bg: rgba(217,119,6,0.12); --lens-warn-fg: #b45309;
+          --lens-warn-bg: rgba(217,119,6,0.12); --lens-warn-fg: #b45309; --lens-warn-strong: #92400e; --lens-err-strong: #991b1b;
           --lens-err-bg: rgba(220,38,38,0.12); --lens-err-fg: #b91c1c;
           --lens-info-bg: rgba(37,99,235,0.12); --lens-info-fg: #1d4ed8;
           --lens-span-fg: #7c3aed;
@@ -572,27 +597,27 @@
     .sep { opacity: 0.5; }
     .q-list { display: flex; flex-direction: column; gap: 6px; }
     .q-row { border: 1px solid var(--lens-border); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); }
-    .q-group { --grp-fg: var(--lens-err-fg); --grp-bg: var(--lens-err-bg); --ease: cubic-bezier(0.2, 0.8, 0.2, 1); border: 1px solid var(--lens-border); border-radius: 10px; background: var(--lens-bg-bar); overflow: hidden; transition: border-color 0.15s, background 0.15s; }
-    .q-group.dup { --grp-fg: var(--lens-warn-fg); --grp-bg: var(--lens-warn-bg); }
+    .q-group { --grp-fg: var(--lens-err-fg); --grp-bg: var(--lens-err-bg); --grp-strong: var(--lens-err-strong); --ease: cubic-bezier(0.2, 0.8, 0.2, 1); border: 1px solid var(--lens-border); border-radius: 8px; background: var(--lens-bg-bar); overflow: hidden; transition: border-color 0.15s, background 0.15s; }
+    .q-group.dup { --grp-fg: var(--lens-warn-fg); --grp-bg: var(--lens-warn-bg); --grp-strong: var(--lens-warn-strong); }
     .q-group:hover, .q-group.open { border-color: color-mix(in srgb, var(--grp-fg) 55%, var(--lens-border)); }
     .q-group-head { appearance: none; display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px 12px 8px 8px; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
     .q-group-head:hover { background: color-mix(in srgb, var(--grp-fg) 5%, transparent); }
     .q-group-head:focus-visible { outline: 2px solid var(--grp-fg); outline-offset: -2px; }
-    .q-tile { flex: none; display: flex; flex-direction: column; align-items: center; justify-content: center; width: 44px; height: 40px; border-radius: 8px; background: var(--grp-bg); color: var(--grp-fg); line-height: 1.1; }
+    .q-tile { flex: none; display: flex; flex-direction: column; align-items: center; justify-content: center; width: 44px; height: 40px; border-radius: 8px; background: var(--grp-bg); color: var(--grp-strong); line-height: 1.1; }
     .q-tile b { font: 700 14px ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .q-tile i { font-style: normal; font-size: 9px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; opacity: 0.85; }
+    .q-tile i { font-style: normal; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; opacity: 0.85; }
     .q-group-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
     .q-group-sub { font-size: 11px; color: var(--lens-fg-muted); overflow-wrap: anywhere; }
     .q-spark { flex: none; }
-    .q-spark rect, .q-bar rect { fill: var(--grp-fg); }
+    .q-spark rect, .q-bar rect { fill: var(--grp-strong); }
     .q-spark rect { opacity: 0.7; }
     .q-total { flex: none; display: flex; flex-direction: column; align-items: flex-end; min-width: 56px; line-height: 1.2; }
     .q-total b { font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--lens-fg); }
     .q-total i { font-style: normal; font-size: 10px; color: var(--lens-fg-muted); }
     .q-chevron { flex: none; width: 16px; text-align: center; color: var(--lens-fg-muted); font-size: 16px; line-height: 1; transition: transform 0.25s var(--ease), color 0.15s; }
-    .q-group-head:hover .q-chevron { color: var(--grp-fg); }
-    .q-group.open .q-chevron { transform: rotate(90deg); color: var(--grp-fg); }
-    .q-runs { display: grid; grid-template-rows: 0fr; visibility: hidden; transition: grid-template-rows 0.25s var(--ease), visibility 0s 0.25s; }
+    .q-group-head:hover .q-chevron { color: var(--grp-strong); }
+    .q-group.open .q-chevron { transform: rotate(90deg); color: var(--grp-strong); }
+    .q-runs { display: grid; grid-template-rows: 0fr; visibility: hidden; transition: grid-template-rows 0.3s cubic-bezier(0.4, 0, 0.2, 1), visibility 0s 0.3s; }
     .q-group.open .q-runs { grid-template-rows: 1fr; visibility: visible; transition: grid-template-rows 0.25s var(--ease), visibility 0s; }
     .q-runs-clip { overflow: hidden; min-height: 0; }
     .q-runs-panel { padding: 2px 12px 6px 64px; border-top: 1px solid var(--lens-border); }
@@ -611,7 +636,17 @@
     .q-bar rect { transform-box: fill-box; transform-origin: left; transform: scaleX(0); transition: transform 0.4s var(--ease) 0.08s; }
     .q-group.open .q-bar rect { transform: scaleX(1); }
     .q-run-ms { flex: none; min-width: 48px; text-align: right; font-size: 11px; color: var(--lens-fg-muted); }
-    @media (prefers-reduced-motion: reduce) { .q-group, .q-runs, .q-run, .q-chevron, .q-bar rect { transition: none; } }
+    .q-runs-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0 2px; border-top: 1px solid color-mix(in srgb, var(--lens-border) 60%, transparent); }
+    .q-run-note { font-size: 11px; color: var(--lens-fg-muted); }
+    .q-group .q-sql { min-width: 0; }
+    @media (max-width: 520px) {
+      .q-spark { display: none; }
+      .q-runs-panel { padding-left: 12px; }
+      .q-run { flex-wrap: wrap; gap: 4px 10px; }
+      .q-run-main { flex-basis: calc(100% - 32px); }
+      .q-bar { flex: 1; width: auto; }
+    }
+    @media (prefers-reduced-motion: reduce) { .q-group, .q-group * { transition: none !important; } }
     .q-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; }
     .q-idx { color: var(--lens-fg-muted); font-size: 11px; min-width: 18px; }
     .q-sql { flex: 1; min-width: 180px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; color: var(--lens-fg); white-space: pre-wrap; word-break: break-word; }
@@ -1081,6 +1116,7 @@
       if (open) state.expandedGroups.add(group);
       target.closest(".q-group")?.classList.toggle("open", open);
       target.setAttribute("aria-expanded", String(open));
+      if (!open) target.focus?.(); // never leave focus inside the runs that just hid
       return;
     }
     if (action === "toggle-dups" || action === "toggle-n1") {
