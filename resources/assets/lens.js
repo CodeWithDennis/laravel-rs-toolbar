@@ -53,6 +53,7 @@
     queryFilter: "",
     duplicatesOnly: false,
     nPlusOneOnly: false,
+    expandedGroups: new Set(),
     clearSeq: 0,
     listError: null,
     lastTabsHtml: "",
@@ -204,6 +205,12 @@
           idx,
           dup: key !== null && (exactCounts.get(key) || 0) > 1,
           n1: nPlusOne.get(q.sql),
+          // Runs of the same N+1 or exact-duplicate query stack into one card.
+          group: nPlusOne.has(q.sql)
+            ? `n1:${q.sql}`
+            : q?.sql && key !== null && (exactCounts.get(key) || 0) > 1
+              ? `dup:${key}`
+              : null,
         };
       })
       .filter(({ q, dup, n1 }) => {
@@ -234,17 +241,15 @@
             })
             .join("")}</div>`
         : "";
-    const dupBadge = (dup) => (dup ? '<span class="badge warn">Duplicate</span>' : "");
     const copyBtn = (idx) =>
       `<button type="button" class="copy-btn" data-copy-idx="${idx}" title="Copy SQL">Copy</button>`;
 
-    const renderRow = ({ q, idx, dup }) => `
-          <div class="q-row ${dup ? "q-dup" : ""}">
+    const renderRow = ({ q, idx }) => `
+          <div class="q-row">
             <div class="q-top">
               <span class="q-idx">${idx + 1}</span>
               <code class="q-sql">${esc(q.sql)}</code>
               <div class="q-meta">
-                ${dupBadge(dup)}
                 <span class="badge">${esc(q.connection)} · ${esc(q.driver)}</span>
                 <span class="badge mono">${formatMs(q.elapsed_ms)}</span>
                 ${copyBtn(idx)}
@@ -254,50 +259,60 @@
             <div class="q-loc mono">${esc(q.location)}${q.joined_transaction ? " · in transaction" : ""}</div>
           </div>`;
 
-    // One card per N+1 group: the SQL once, then each run underneath.
-    const renderGroup = (runs) => {
+    // One stacked card per group of repeated queries: the SQL once, each run revealed on expand.
+    // N+1 groups (same SQL, different bindings) are red; exact duplicates are orange.
+    const renderGroup = (id, runs) => {
       const { q, n1 } = runs[0];
+      const isN1 = id.startsWith("n1:");
+      const open = state.expandedGroups.has(id);
       const sameLocation = runs.every((r) => r.q.location === q.location);
-      const title = `This query ran ${atLeast ? "at least " : ""}${n1.count} times, ${formatMs(n1.ms)} in total`;
+      const totalMs = isN1
+        ? n1.ms
+        : runs.reduce((sum, r) => sum + (Number(r.q.elapsed_ms) || 0), 0);
+      const count = isN1 ? n1.count : runs.length;
+      const title = isN1
+        ? `This query ran ${atLeast ? "at least " : ""}${count} times, ${formatMs(totalMs)} in total`
+        : `Same SQL and bindings ran ${count} times, ${formatMs(totalMs)} in total`;
+      const badge = isN1
+        ? `<span class="badge err" title="${title}">N+1 ×${atLeast}${count}</span>`
+        : `<span class="badge warn" title="${title}">Duplicate ×${count}</span>`;
       return `
-          <div class="q-group">
-            <div class="q-top">
+          <div class="q-group${isN1 ? "" : " dup"}${open ? " open" : ""}">
+            <button type="button" class="q-group-head" data-action="toggle-group" data-group="${esc(id)}" aria-expanded="${open}" title="${open ? "Hide" : "Show"} ${runs.length} runs">
+              <span class="q-chevron" aria-hidden="true">›</span>
               <code class="q-sql">${esc(q.sql)}</code>
-              <div class="q-meta">
-                <span class="badge err" title="${title}">N+1 ×${atLeast}${n1.count}</span>
+              <span class="q-meta">
+                ${badge}
                 <span class="badge">${esc(q.connection)} · ${esc(q.driver)}</span>
-                <span class="badge mono">${formatMs(n1.ms)} total</span>
-              </div>
-            </div>
-            ${sameLocation ? `<div class="q-loc mono">${esc(q.location)}</div>` : ""}
-            <div class="q-runs">${runs
-              .map(
-                (run) => `
-              <div class="q-run">
-                <span class="q-idx">${run.idx + 1}</span>
-                ${bindingsHtml(run.q)}
-                <div class="q-meta">
-                  ${dupBadge(run.dup)}
-                  ${sameLocation ? "" : `<span class="q-loc mono">${esc(run.q.location)}</span>`}
-                  <span class="badge mono">${formatMs(run.q.elapsed_ms)}</span>
-                  ${copyBtn(run.idx)}
-                </div>
-              </div>`,
-              )
-              .join("")}</div>
+                <span class="badge mono">${formatMs(totalMs)} total</span>
+              </span>
+              ${sameLocation ? `<span class="q-loc mono q-group-loc">${esc(q.location)}</span>` : ""}
+            </button>
+            ${open ? `<div class="q-runs">${runs.map((run) => renderRun(run, sameLocation)).join("")}</div>` : ""}
           </div>`;
     };
 
-    // Runs of an N+1 group collect under the group's first appearance in the list.
+    const renderRun = (run, sameLocation) => `
+              <div class="q-run">
+                <span class="q-idx">${run.idx + 1}</span>
+                <span class="q-run-main">
+                  ${bindingsHtml(run.q)}
+                  ${sameLocation ? "" : `<span class="q-loc mono">${esc(run.q.location)}</span>`}
+                </span>
+                <span class="badge mono">${formatMs(run.q.elapsed_ms)}</span>
+                ${copyBtn(run.idx)}
+              </div>`;
+
+    // A group's runs collect under its first appearance in the list.
     const groups = new Map();
     for (const item of visible) {
-      if (item.n1) groups.set(item.q.sql, [...(groups.get(item.q.sql) || []), item]);
+      if (item.group) groups.set(item.group, [...(groups.get(item.group) || []), item]);
     }
     const rows = visible
       .map((item) => {
-        if (!item.n1) return renderRow(item);
-        const runs = groups.get(item.q.sql);
-        return runs[0] === item ? renderGroup(runs) : "";
+        if (!item.group) return renderRow(item);
+        const runs = groups.get(item.group);
+        return runs[0] === item ? renderGroup(item.group, runs) : "";
       })
       .join("");
 
@@ -552,13 +567,23 @@
     .sep { opacity: 0.5; }
     .q-list { display: flex; flex-direction: column; gap: 6px; }
     .q-row { border: 1px solid var(--lens-border); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); }
-    .q-row.q-dup { border-color: var(--lens-warn-fg); }
-    .q-group { border: 1px solid var(--lens-err-fg); border-left-width: 3px; border-radius: 8px; padding: 8px 10px; background: var(--lens-err-bg); }
-    .q-runs { display: flex; flex-direction: column; margin-top: 6px; border-top: 1px solid var(--lens-border); }
-    .q-run { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--lens-border); }
-    .q-run:last-child { border-bottom: 0; padding-bottom: 0; }
-    .q-run .bindings { flex: 1; margin-top: 0; padding-left: 0; }
-    .q-run .q-meta { margin-left: auto; }
+    .q-group { --grp-fg: var(--lens-err-fg); --grp-bg: var(--lens-err-bg); --edge: color-mix(in srgb, var(--grp-fg) 40%, var(--lens-border)); border: 1px solid var(--edge); border-left: 3px solid var(--grp-fg); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); transition: transform 0.12s, box-shadow 0.12s; }
+    .q-group.dup { --grp-fg: var(--lens-warn-fg); --grp-bg: var(--lens-warn-bg); }
+    .q-group:not(.open) { margin-bottom: 16px; box-shadow: 0 6px 0 -2px var(--lens-bg-bar), 0 7px 0 -2px var(--edge), 0 12px 0 -4px var(--lens-bg-bar), 0 13px 0 -4px var(--edge); }
+    .q-group:not(.open):hover { transform: translateY(-1px); border-color: var(--grp-fg); }
+    .q-group-head { appearance: none; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; border-radius: 4px; }
+    .q-group-head:focus-visible { outline: 2px solid var(--grp-fg); outline-offset: 2px; }
+    .q-chevron { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 5px; background: var(--grp-bg); color: var(--grp-fg); font-size: 13px; line-height: 1; transition: transform 0.12s, background 0.12s; }
+    .q-group-head:hover .q-chevron { background: var(--grp-fg); color: var(--lens-bg-bar); }
+    .q-group.open .q-chevron { transform: rotate(90deg); }
+    .q-group-loc { width: 100%; padding-left: 26px; margin: 0; font-size: 11px; color: var(--lens-fg-muted); }
+    .q-runs { margin-top: 8px; padding: 2px 10px; border-radius: 6px; background: color-mix(in srgb, var(--grp-fg) 7%, transparent); }
+    .q-run { display: flex; align-items: center; gap: 10px; padding: 5px 0; }
+    .q-run + .q-run { border-top: 1px solid color-mix(in srgb, var(--grp-fg) 18%, transparent); }
+    .q-run .q-idx { min-width: 18px; text-align: right; }
+    .q-run-main { flex: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
+    .q-run .bindings { margin: 0; padding: 0; }
+    .q-run .q-loc { margin: 0; padding: 0; }
     .q-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; }
     .q-idx { color: var(--lens-fg-muted); font-size: 11px; min-width: 18px; }
     .q-sql { flex: 1; min-width: 180px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; color: var(--lens-fg); white-space: pre-wrap; word-break: break-word; }
@@ -1021,11 +1046,16 @@
       }
       return;
     }
-    if (action === "toggle-dups" || action === "toggle-n1") {
-      const key = action === "toggle-dups" ? "duplicatesOnly" : "nPlusOneOnly";
-      state[key] = !state[key];
-      target.classList.toggle("active", state[key]);
-      target.setAttribute("aria-pressed", String(state[key]));
+    if (action === "toggle-dups" || action === "toggle-n1" || action === "toggle-group") {
+      if (action === "toggle-group") {
+        const group = target.getAttribute("data-group");
+        if (!state.expandedGroups.delete(group)) state.expandedGroups.add(group);
+      } else {
+        const key = action === "toggle-dups" ? "duplicatesOnly" : "nPlusOneOnly";
+        state[key] = !state[key];
+        target.classList.toggle("active", state[key]);
+        target.setAttribute("aria-pressed", String(state[key]));
+      }
       const list = el.panel.querySelector("#q-list");
       const detail = selectedDetail();
       const queries = detail?.collectors?.find((c) => c.id === "queries");

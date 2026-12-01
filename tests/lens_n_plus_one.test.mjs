@@ -103,9 +103,10 @@ async function boot(requests) {
   return {
     panel,
     qList,
-    async click(action) {
+    async click(action, attrs = {}) {
       const button = stubElement();
       button.setAttribute("data-action", action);
+      for (const [name, value] of Object.entries(attrs)) button.setAttribute(name, value);
       button.closest = () => button;
       await shadow.listeners.click({ target: button });
       return button;
@@ -134,24 +135,59 @@ const nPlusOneRequest = {
 };
 
 const count = (html, re) => (html.match(re) || []).length;
-// Each N+1 run is a `q-run` inside one `q-group` card; other queries are plain `q-row`s.
-const n1Rows = (html) => count(html, /class="q-run"/g);
-const n1Groups = (html) => count(html, /class="q-group"/g);
-const allRows = (html) => count(html, /class="q-row |class="q-run"/g);
+// An N+1 group is one `q-group` card whose `q-run`s show only while expanded; other queries are `q-row`s.
+const n1Runs = (html) => count(html, /class="q-run"/g);
+const n1Groups = (html) => count(html, /class="q-group( open)?"/g);
+const allRows = (html) => count(html, /class="q-row"|class="q-group( dup)?( open)?"/g);
+const dupGroups = (html) => count(html, /class="q-group dup( open)?"/g);
 
 test("flags SQL repeated >= 3 times as N+1, but not pairs", async () => {
   const { panel } = await boot([nPlusOneRequest]);
-  assert.equal(allRows(panel.innerHTML), 6);
-  assert.equal(n1Rows(panel.innerHTML), 3);
+  assert.equal(allRows(panel.innerHTML), 3);
   assert.equal(n1Groups(panel.innerHTML), 1);
+  assert.equal(dupGroups(panel.innerHTML), 1, "the repeated pair is an exact-duplicate group");
+  assert.equal(n1Runs(panel.innerHTML), 0, "a group starts collapsed");
   assert.match(panel.innerHTML, />N\+1 ×3</);
   assert.match(panel.innerHTML, /title="This query ran 3 times, 4\.50ms in total"/);
   assert.match(panel.innerHTML, /data-action="toggle-n1" aria-pressed="false">3 N\+1 queries</);
 });
 
+test("a group expands to show each run and collapses again", async () => {
+  const lens = await boot([nPlusOneRequest]);
+  await lens.click("toggle-group", { "data-group": `n1:${N1_SQL}` });
+  assert.equal(n1Runs(lens.qList.innerHTML), 3);
+  assert.match(lens.qList.innerHTML, /class="q-group open"/);
+  assert.match(lens.qList.innerHTML, /aria-expanded="true"/);
+
+  await lens.click("toggle-group", { "data-group": `n1:${N1_SQL}` });
+  assert.equal(n1Runs(lens.qList.innerHTML), 0);
+});
+
+test("exact duplicates stack into an expandable orange card, different bindings do not", async () => {
+  const bound = (query, value) => ({ ...sql(query), bindings: [{ value }] });
+  const users = "select * from users where id = ?";
+  const lens = await boot([
+    {
+      id: "a",
+      statements: [
+        bound(users, "1"),
+        bound(users, "1"),
+        bound("select * from tags where id = ?", "1"),
+      ],
+    },
+  ]);
+  assert.equal(dupGroups(lens.panel.innerHTML), 1);
+  assert.match(lens.panel.innerHTML, />Duplicate ×2</);
+  assert.equal(allRows(lens.panel.innerHTML), 2, "one duplicate card plus the distinct query");
+  assert.equal(n1Groups(lens.panel.innerHTML), 0);
+
+  await lens.click("toggle-group", { "data-group": "dup:select * from users where id = ?\x011" });
+  assert.equal(n1Runs(lens.qList.innerHTML), 2);
+});
+
 test("no N+1 badge or summary button below the threshold", async () => {
   const { panel } = await boot([{ id: "a", statements: nPlusOneRequest.statements.slice(0, 3) }]);
-  assert.equal(n1Rows(panel.innerHTML), 0);
+  assert.equal(n1Groups(panel.innerHTML), 0);
   assert.doesNotMatch(panel.innerHTML, /toggle-n1|N\+1/);
 });
 
@@ -175,7 +211,7 @@ test("missing, null or empty SQL is never grouped as N+1", async () => {
   ];
   const { panel } = await boot([{ id: "a", statements }]);
   assert.equal(allRows(panel.innerHTML), 9);
-  assert.equal(n1Rows(panel.innerHTML), 0);
+  assert.equal(n1Groups(panel.innerHTML), 0);
   assert.doesNotMatch(panel.innerHTML, /toggle-n1/);
 });
 
@@ -183,12 +219,12 @@ test("toggle-n1 filters rows to N+1 queries and back", async () => {
   const lens = await boot([nPlusOneRequest]);
   const on = await lens.click("toggle-n1");
   assert.equal(on.getAttribute("aria-pressed"), "true");
-  assert.equal(allRows(lens.qList.innerHTML), 3);
-  assert.equal(n1Rows(lens.qList.innerHTML), 3);
+  assert.equal(allRows(lens.qList.innerHTML), 1);
+  assert.equal(n1Groups(lens.qList.innerHTML), 1);
 
   const off = await lens.click("toggle-n1");
   assert.equal(off.getAttribute("aria-pressed"), "false");
-  assert.equal(allRows(lens.qList.innerHTML), 6);
+  assert.equal(allRows(lens.qList.innerHTML), 3);
 });
 
 test("an active N+1 filter does not hide everything on a request without N+1", async () => {
