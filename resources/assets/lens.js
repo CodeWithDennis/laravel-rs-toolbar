@@ -1131,21 +1131,18 @@
       const group = target.getAttribute("data-group");
       const open = !state.expandedGroups.delete(group);
       if (open) state.expandedGroups.add(group);
-      target.closest(".q-group")?.classList.toggle("open", open);
+      // A header pinned to the top of the panel drops back to its natural spot, far above, the
+      // moment `open` goes away; note that now and put it back in view right after.
+      const panelTop = el.panel.getBoundingClientRect?.().top;
+      const pinned = !open && target.getBoundingClientRect?.().top <= panelTop + 1;
+      const card = target.closest(".q-group");
+      card?.classList.toggle("open", open);
       target.setAttribute("aria-expanded", String(open));
       // `inert` takes collapsed runs out of the tab order and a11y tree immediately, while the
       // CSS height transition is still running; focus goes back to the header.
-      target.closest(".q-group")?.querySelector?.(".q-runs")?.toggleAttribute?.("inert", !open);
-      if (!open) {
-        target.focus?.();
-        // Collapsing a long card shrinks the list under the pinned header; once the height
-        // transition is done, bring the header back into view if it was left above the panel.
-        setTimeout(() => {
-          const top = target.getBoundingClientRect?.().top;
-          if (top < el.panel.getBoundingClientRect?.().top)
-            target.scrollIntoView?.({ block: "nearest" });
-        }, 320);
-      }
+      card?.querySelector?.(".q-runs")?.toggleAttribute?.("inert", !open);
+      if (!open) target.focus?.();
+      if (pinned) target.scrollIntoView?.({ block: "start" });
       return;
     }
     if (action === "toggle-dups" || action === "toggle-n1") {

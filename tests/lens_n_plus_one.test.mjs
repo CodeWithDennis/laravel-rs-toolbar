@@ -79,12 +79,9 @@ async function boot(requests) {
     return json({ id: r.id, collectors: [{ id: "queries", data: r }] });
   };
 
-  const timers = [];
   const win = {
     innerHeight: 1000,
     fetch,
-    setTimeout: (fn) => timers.push(fn),
-    clearTimeout() {},
     localStorage: {
       getItem: (k) =>
         ({ laravel_rust_lens_open: "true", laravel_rust_lens_tab: "queries" })[k] ?? null,
@@ -116,9 +113,6 @@ async function boot(requests) {
   return {
     panel,
     qList,
-    flushTimers() {
-      while (timers.length) timers.shift()();
-    },
     async click(action, attrs = {}, { rectTop = 300 } = {}) {
       const button = stubElement();
       button.setAttribute("data-action", action);
@@ -559,21 +553,18 @@ test("the tooltip pluralises", async () => {
   assert.match(lens.qList.innerHTML, /title="Show or hide 1 run"/);
 });
 
-test("collapsing a card whose pinned header ended up above the panel scrolls it back into view", async () => {
+test("collapsing a card whose header is pinned to the panel top keeps that header in view", async () => {
   const lens = await boot([{ id: "a", statements: repeat(POSTS, 3) }]);
   const id = groupId(lens.panel.innerHTML);
   await lens.click("toggle-group", { "data-group": id });
 
-  const visible = await lens.click("toggle-group", { "data-group": id }, { rectTop: 300 });
-  lens.flushTimers();
-  assert.equal(
-    visible.scrolledTo,
-    undefined,
-    "header still inside the panel: leave the scroll alone",
-  );
+  const inView = await lens.click("toggle-group", { "data-group": id }, { rectTop: 300 });
+  assert.equal(inView.scrolledTo, undefined, "header inside the panel: leave the scroll alone");
 
   await lens.click("toggle-group", { "data-group": id });
-  const hidden = await lens.click("toggle-group", { "data-group": id }, { rectTop: 215 });
-  lens.flushTimers();
-  assert.equal(hidden.scrolledTo?.block, "nearest");
+  const pinned = await lens.click("toggle-group", { "data-group": id }, { rectTop: 280 });
+  assert.equal(pinned.scrolledTo?.block, "start", "pinned header is put back at the top at once");
+
+  const opening = await lens.click("toggle-group", { "data-group": id }, { rectTop: 280 });
+  assert.equal(opening.scrolledTo, undefined, "opening never scrolls");
 });
