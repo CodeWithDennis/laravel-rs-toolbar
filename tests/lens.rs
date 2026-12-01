@@ -20,11 +20,14 @@ use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
 use serde::Serialize;
 use serde_json::{Value, json};
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::Registry;
+use tracing_subscriber::layer::SubscriberExt;
 
 use laravel_rust_lens::{
     Badge, BadgeTone, BootContext, CapturedBinding, CapturedQuery, CollectContext, Collector,
-    LensMessage, LensServiceProvider, LensStore, MessageLevel, RegisterContext, RequestScope,
-    RouteCollector, TimelineSpan,
+    LensLogLayer, LensMessage, LensServiceProvider, LensStore, MessageLevel, MessagesCollector,
+    RegisterContext, RequestScope, RouteCollector, TimelineSpan,
 };
 
 const TEST_APP_KEY: &str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -165,8 +168,8 @@ fn register_core_routes(route: &mut Router) {
             tokio::time::sleep(Duration::from_millis(2)).await;
         })
         .await;
-        laravel_rust_lens::info("hello info");
-        laravel_rust_lens::warn("hello warn");
+        tracing::info!("hello info");
+        tracing::warn!("hello warn");
         laravel_rust_lens::record("custom_raw", json!({ "k": "v" }));
         laravel_rust_lens::record_typed(CacheHit {
             key: "users".to_owned(),
@@ -184,22 +187,22 @@ fn register_core_routes(route: &mut Router) {
     });
 
     route.get("/users/{id}", |Path(id): Path<String>| async move {
-        laravel_rust_lens::error(format!("failed user {id}"));
+        tracing::error!("failed user {id}");
         Response::new("<html><body>User</body></html>")
             .with_header(header::CONTENT_TYPE, "text/html; charset=utf-8")
     });
 
     route.get("/many-messages", || async {
         for i in 0..5 {
-            laravel_rust_lens::info(format!("msg-{i}"));
+            tracing::info!("msg-{i}");
         }
         "ok"
     });
 
     route.get("/isolated/{tag}", |Path(tag): Path<String>| async move {
-        laravel_rust_lens::info(format!("start-{tag}"));
+        tracing::info!("start-{tag}");
         tokio::time::sleep(Duration::from_millis(15)).await;
-        laravel_rust_lens::info(format!("end-{tag}"));
+        tracing::info!("end-{tag}");
         tag
     });
 
@@ -259,6 +262,12 @@ fn register_edge_routes(route: &mut Router) {
         tokio::time::sleep(Duration::from_secs(5)).await;
         "done"
     });
+}
+
+async fn with_lens_logging<F: std::future::IntoFuture>(app: &Application, future: F) -> F::Output {
+    let store = app.resolve::<LensStore>().await;
+    let subscriber = Registry::default().with(store.log_layer());
+    future.into_future().with_subscriber(subscriber).await
 }
 
 fn find_collector<'a>(detail: &'a Value, id: &str) -> &'a Value {
@@ -331,12 +340,14 @@ async fn custom_collector_lifecycle_typed_entries_and_detail_endpoints() {
     asset.assert_ok();
     assert!(asset.text().contains("LaravelRustLens"));
 
-    let page = app
-        .get("/page?token=supersecret&page=2")
-        .header("authorization", "Bearer secret-token")
-        .header("x-csrf-token", "csrf-secret")
-        .header("x-internal-secret", "private-val")
-        .await;
+    let page = with_lens_logging(
+        &app,
+        app.get("/page?token=supersecret&page=2")
+            .header("authorization", "Bearer secret-token")
+            .header("x-csrf-token", "csrf-secret")
+            .header("x-internal-secret", "private-val"),
+    )
+    .await;
     page.assert_ok();
 
     let id = page
@@ -370,6 +381,13 @@ async fn custom_collector_lifecycle_typed_entries_and_detail_endpoints() {
     assert_eq!(summaries[0]["query_string"], "token=[redacted]&page=2");
 
     let detail: Value = app.get(format!("/_lens/requests/{id}")).await.json();
+    assert_page_detail(&detail);
+
+    let store = probe.store.lock().unwrap().clone().unwrap();
+    assert_eq!(store.active_count(), 0);
+}
+
+fn assert_page_detail(detail: &Value) {
     assert!(
         detail["collectors"]
             .as_array()
@@ -380,34 +398,31 @@ async fn custom_collector_lifecycle_typed_entries_and_detail_endpoints() {
 
     #[cfg(feature = "database")]
     {
-        let queries = find_collector(&detail, "queries");
+        let queries = find_collector(detail, "queries");
         assert_eq!(queries["badge"]["count"], 2);
         assert_eq!(queries["badge"]["tone"], "warning");
         assert_eq!(queries["data"]["duplicate_count"], 1);
         assert_eq!(queries["data"]["statements"][0]["driver"], "SQLite");
     }
 
-    let req_headers = &find_collector(&detail, "request")["data"]["request_headers"];
+    let req_headers = &find_collector(detail, "request")["data"]["request_headers"];
     assert_eq!(req_headers["authorization"], json!(["[redacted]"]));
     assert_eq!(req_headers["x-csrf-token"], json!(["[redacted]"]));
     assert_eq!(req_headers["x-internal-secret"], json!(["[redacted]"]));
 
-    let messages = find_collector(&detail, "messages");
+    let messages = find_collector(detail, "messages");
     assert_eq!(messages["badge"]["count"], 2);
     assert_eq!(messages["badge"]["tone"], "warning");
 
-    let timeline = find_collector(&detail, "timeline");
+    let timeline = find_collector(detail, "timeline");
     assert_eq!(timeline["badge"]["count"], 1);
     assert_eq!(timeline["data"]["spans"][0]["label"], "load_number");
 
-    let cache = find_collector(&detail, "cache");
+    let cache = find_collector(detail, "cache");
     assert_eq!(cache["badge"]["count"], 1);
     assert_eq!(cache["data"]["hits"][0]["key"], "users");
     assert_eq!(cache["data"]["raw"], json!([{ "k": "v" }]));
     assert_eq!(cache["data"]["hooks"], json!(["on_request", "on_response"]));
-
-    let store = probe.store.lock().unwrap().clone().unwrap();
-    assert_eq!(store.active_count(), 0);
 }
 
 #[laravel::test]
@@ -421,7 +436,7 @@ async fn captures_route_metadata_danger_badge_api_and_after_cursor() {
         LensServiceProvider::default(),
     );
 
-    let user_res = app.get("/users/42").await;
+    let user_res = with_lens_logging(&app, app.get("/users/42")).await;
     user_res.assert_ok();
     assert!(user_res.text().contains(r#"data-endpoint="/_custom_lens""#));
     let user_id = user_res.header("x-lens-id").unwrap().to_owned();
@@ -622,7 +637,10 @@ async fn isolates_collector_panics_replaces_collectors_and_supports_empty_provid
 async fn concurrent_requests_stay_strictly_isolated() {
     let app = app_with(&[("LENS_ENABLED", "true")], LensServiceProvider::default());
 
-    let (res_a, res_b) = tokio::join!(app.get("/isolated/alpha"), app.get("/isolated/beta"));
+    let (res_a, res_b) = with_lens_logging(&app, async {
+        tokio::join!(app.get("/isolated/alpha"), app.get("/isolated/beta"))
+    })
+    .await;
     res_a.assert_ok();
     res_b.assert_ok();
 
@@ -665,7 +683,7 @@ async fn enforces_eviction_truncation_per_category_skip_segments_and_cancellatio
         LensServiceProvider::new().with_collector(collector),
     );
 
-    let many = app.get("/many-messages").await;
+    let many = with_lens_logging(&app, app.get("/many-messages")).await;
     many.assert_ok();
     let many_id = many.header("x-lens-id").unwrap().to_owned();
     let many_detail: Value = app.get(format!("/_lens/requests/{many_id}")).await.json();
@@ -711,12 +729,22 @@ fn custom_collector_and_fixtures_can_be_unit_tested_without_http_app() {
     scope.record_entry("hook", json!("unit"));
 
     let mut snapshot = scope.into_snapshot();
-    snapshot.messages.push(LensMessage::new(
-        MessageLevel::Info,
-        "fixture",
-        1_700_000_000,
-        Duration::from_millis(5),
-    ));
+    snapshot.messages.push(
+        LensMessage::new(
+            MessageLevel::Info,
+            "fixture",
+            1_700_000_000,
+            Duration::from_millis(5),
+        )
+        .with_target("app::fixture")
+        .with_location("tests/lens.rs:1")
+        .with_fields([("id".to_owned(), "42".to_owned())].into_iter().collect())
+        .with_context(
+            [("tenant".to_owned(), "acme".to_owned())]
+                .into_iter()
+                .collect(),
+        ),
+    );
     snapshot.spans.push(TimelineSpan::new(
         "render",
         Duration::from_millis(1),
@@ -742,20 +770,25 @@ async fn propagates_scope_into_spawned_tasks_and_allows_reentrant_record() {
 
     impl Serialize for ReentrantPayload {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            laravel_rust_lens::info("reentrant-from-serialize");
+            tracing::info!("reentrant-from-serialize");
             serializer.serialize_str("ok")
         }
     }
 
     let scope = RequestScope::new_for_test();
+    let subscriber = Registry::default().with(LensLogLayer::new());
     scope
         .run(async {
             laravel_rust_lens::record("reentrant", ReentrantPayload);
-            let child = tokio::spawn(laravel_rust_lens::in_current_request(async {
-                laravel_rust_lens::info("from-spawned-task");
-            }));
+            let child = tokio::spawn(
+                laravel_rust_lens::in_current_request(async {
+                    tracing::info!("from-spawned-task");
+                })
+                .with_current_subscriber(),
+            );
             child.await.unwrap();
         })
+        .with_subscriber(subscriber)
         .await;
 
     let snapshot = scope.into_snapshot();
@@ -769,4 +802,48 @@ async fn propagates_scope_into_spawned_tasks_and_allows_reentrant_record() {
         vec!["reentrant-from-serialize", "from-spawned-task"]
     );
     assert_eq!(snapshot.raw_entries("reentrant"), &[json!("ok")]);
+}
+
+#[laravel::test]
+async fn supports_custom_subscriber_layer_and_messages_collector_builders() {
+    // Exercise MessagesCollector builder API & LENS_CAPTURE_LOGS=false cleanly.
+    let app = app_with(
+        &[("LENS_ENABLED", "true"), ("LENS_CAPTURE_LOGS", "false")],
+        LensServiceProvider::new().with_collector(
+            MessagesCollector::new()
+                .without_tracing()
+                .with_log_filter("debug")
+                .with_ignored_targets(["noisy_crate"])
+                .without_default_ignored_targets(),
+        ),
+    );
+
+    let res = with_lens_logging(&app, app.get("/page")).await;
+    res.assert_ok();
+
+    let id = res.header("x-lens-id").unwrap();
+    let detail: Value = app.get(format!("/_lens/requests/{id}")).await.json();
+    assert_eq!(find_collector(&detail, "messages")["badge"]["count"], 2);
+
+    // Standalone LensLogLayer::new() captures into any active RequestScope
+    let scope = RequestScope::new_for_test();
+    let standalone = Registry::default().with(LensLogLayer::new());
+    scope
+        .run(async {
+            tracing::info!(target: "app::demo", count = 5, "standalone captured");
+            tracing::debug!(target: "app::demo", "standalone debug");
+        })
+        .with_subscriber(standalone)
+        .await;
+
+    let snap = scope.into_snapshot();
+    assert_eq!(snap.messages.len(), 2);
+    assert_eq!(snap.messages[0].message, "standalone captured");
+    assert_eq!(snap.messages[0].target.as_deref(), Some("app::demo"));
+    assert_eq!(
+        snap.messages[0].fields.get("count").map(String::as_str),
+        Some("5")
+    );
+    assert_eq!(snap.messages[1].level, MessageLevel::Debug);
+    assert_eq!(snap.messages[1].message, "standalone debug");
 }

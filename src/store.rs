@@ -1,10 +1,10 @@
 use std::any::{Any, TypeId};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,8 +20,10 @@ use crate::collector::{
     Badge, BadgeTone, CollectContext, CollectorOutput, DynCollector, Entry, RequestSnapshot,
 };
 use crate::config::strip_port;
+use crate::logging::LensLogLayer;
 
 const MAX_STRING_BYTES: usize = 16 * 1024;
+const MAX_FIELDS_PER_MESSAGE: usize = 64;
 const TRUNCATED_SUFFIX: &str = "… [truncated]";
 
 tokio::task_local! {
@@ -82,11 +84,15 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
         .unwrap_or("unknown panic")
 }
 
-/// Severity level for a custom Lens message.
+/// Severity level for a captured log or custom Lens message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum MessageLevel {
+    /// Verbose trace diagnostic message.
+    Trace,
+    /// Debugging message.
+    Debug,
     /// Informational message.
     Info,
     /// Warning message.
@@ -95,7 +101,19 @@ pub enum MessageLevel {
     Error,
 }
 
-/// Message recorded via [`crate::info`], [`crate::warn`], or [`crate::error`].
+impl From<tracing::Level> for MessageLevel {
+    fn from(level: tracing::Level) -> Self {
+        match level {
+            tracing::Level::TRACE => Self::Trace,
+            tracing::Level::DEBUG => Self::Debug,
+            tracing::Level::INFO => Self::Info,
+            tracing::Level::WARN => Self::Warn,
+            tracing::Level::ERROR => Self::Error,
+        }
+    }
+}
+
+/// Message captured from `tracing` / `laravel-rust` logging.
 #[derive(Clone, Debug, Serialize)]
 #[non_exhaustive]
 pub struct LensMessage {
@@ -103,6 +121,18 @@ pub struct LensMessage {
     pub level: MessageLevel,
     /// Message text.
     pub message: String,
+    /// Optional `tracing` target or module path (e.g. `"app::orders"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Optional `file:line` source location.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Structured key-value fields attached to a `tracing` event.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+    /// Active `laravel::context` logged values at the time the event was emitted.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub context: BTreeMap<String, String>,
     /// Wall-clock timestamp in Unix milliseconds.
     pub timestamp_ms: u64,
     /// Offset from the start of the profiled request.
@@ -122,10 +152,57 @@ impl LensMessage {
         Self {
             level,
             message: message.into(),
+            target: None,
+            location: None,
+            fields: BTreeMap::new(),
+            context: BTreeMap::new(),
             timestamp_ms,
             offset,
         }
     }
+
+    /// Sets the `tracing` target on this message fixture.
+    #[must_use]
+    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+
+    /// Sets the `file:line` source location on this message fixture.
+    #[must_use]
+    pub fn with_location(mut self, location: impl Into<String>) -> Self {
+        self.location = Some(location.into());
+        self
+    }
+
+    /// Attaches structured fields to this message fixture.
+    #[must_use]
+    pub fn with_fields(mut self, fields: BTreeMap<String, String>) -> Self {
+        self.fields = fields;
+        self
+    }
+
+    /// Attaches `laravel::context` values to this message fixture.
+    #[must_use]
+    pub fn with_context(mut self, context: BTreeMap<String, String>) -> Self {
+        self.context = context;
+        self
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MessageMetadata {
+    pub(crate) target: Option<String>,
+    pub(crate) location: Option<String>,
+    pub(crate) fields: BTreeMap<String, String>,
+    pub(crate) context: BTreeMap<String, String>,
+}
+
+fn cap_string_map(map: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    map.into_iter()
+        .take(MAX_FIELDS_PER_MESSAGE)
+        .map(|(k, v)| (cap_string(k), cap_string(v)))
+        .collect()
 }
 
 /// Named span recorded via [`crate::measure`].
@@ -369,17 +446,36 @@ impl ActiveBuffer {
         }
     }
 
-    pub(crate) fn push_message(&mut self, level: MessageLevel, message: String) {
+    pub(crate) fn push_message(&mut self, level: MessageLevel, message: String) -> bool {
+        self.push_message_with_metadata(level, message, MessageMetadata::default())
+    }
+
+    pub(crate) fn push_message_with_metadata(
+        &mut self,
+        level: MessageLevel,
+        message: String,
+        meta: MessageMetadata,
+    ) -> bool {
         if self.data.messages.len() < self.max_entries {
             self.data.messages.push(LensMessage {
                 level,
                 message: cap_string(message),
+                target: meta.target.map(cap_string),
+                location: meta.location.map(cap_string),
+                fields: cap_string_map(meta.fields),
+                context: cap_string_map(meta.context),
                 timestamp_ms: now_ms(),
                 offset: self.started.elapsed(),
             });
+            self.data.messages.len() >= self.max_entries
         } else {
             self.data.truncated_messages += 1;
+            true
         }
+    }
+
+    pub(crate) fn increment_truncated_messages(&mut self) {
+        self.data.truncated_messages += 1;
     }
 
     pub(crate) fn push_span(&mut self, label: String, started: Instant, duration: Duration) {
@@ -420,13 +516,27 @@ impl ActiveBuffer {
     }
 }
 
+struct ScopeInner {
+    buffer: Mutex<ActiveBuffer>,
+    messages_full: AtomicBool,
+}
+
+impl ScopeInner {
+    fn new(started: Instant, max_entries: usize) -> Self {
+        Self {
+            buffer: Mutex::new(ActiveBuffer::new(started, max_entries)),
+            messages_full: AtomicBool::new(max_entries == 0),
+        }
+    }
+}
+
 /// Handle passed to [`crate::Collector::on_request`] and [`crate::Collector::on_response`]
 /// for recording data directly into the active request.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct RequestScope {
     store_nonce: u64,
-    buffer: Arc<Mutex<ActiveBuffer>>,
+    inner: Arc<ScopeInner>,
 }
 
 impl fmt::Debug for RequestScope {
@@ -440,16 +550,25 @@ impl RequestScope {
     /// and [`crate::Collector::on_response`] without spinning up an HTTP application.
     #[must_use]
     pub fn new_for_test() -> Self {
+        Self::new_with_limit(0, 500)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_limit(max_entries: usize) -> Self {
+        Self::new_with_limit(0, max_entries)
+    }
+
+    fn new_with_limit(store_nonce: u64, max_entries: usize) -> Self {
         Self {
-            store_nonce: 0,
-            buffer: Arc::new(Mutex::new(ActiveBuffer::new(Instant::now(), 500))),
+            store_nonce,
+            inner: Arc::new(ScopeInner::new(Instant::now(), max_entries)),
         }
     }
 
     /// Consumes this scope and extracts its recorded entries into a [`RequestSnapshot`].
     #[must_use]
     pub fn into_snapshot(self) -> RequestSnapshot {
-        let data = std::mem::take(&mut mutex_lock(&self.buffer).data);
+        let data = std::mem::take(&mut mutex_lock(&self.inner.buffer).data);
         RequestSnapshot {
             queries: data.queries,
             messages: data.messages,
@@ -473,23 +592,46 @@ impl RequestScope {
     /// Appends a message to this request's Messages tab.
     pub fn record_message(&self, level: MessageLevel, message: impl Into<String>) {
         let msg = message.into();
-        mutex_lock(&self.buffer).push_message(level, msg);
+        let full = mutex_lock(&self.inner.buffer).push_message(level, msg);
+        if full {
+            self.inner.messages_full.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn messages_full(&self) -> bool {
+        self.inner.messages_full.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn increment_truncated_messages(&self) {
+        mutex_lock(&self.inner.buffer).increment_truncated_messages();
+    }
+
+    pub(crate) fn record_message_with_metadata(
+        &self,
+        level: MessageLevel,
+        message: String,
+        meta: MessageMetadata,
+    ) {
+        let full = mutex_lock(&self.inner.buffer).push_message_with_metadata(level, message, meta);
+        if full {
+            self.inner.messages_full.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Records a named timing span on this request's Timeline tab.
     pub fn record_span(&self, label: impl Into<String>, started: Instant, duration: Duration) {
         let label = label.into();
-        mutex_lock(&self.buffer).push_span(label, started, duration);
+        mutex_lock(&self.inner.buffer).push_span(label, started, duration);
     }
 
     /// Appends a raw JSON entry under `key` for this request.
     pub fn record_entry(&self, key: &'static str, value: Value) {
-        mutex_lock(&self.buffer).push_raw_entry(key, value);
+        mutex_lock(&self.inner.buffer).push_raw_entry(key, value);
     }
 
     /// Appends a strongly typed [`Entry`] for this request.
     pub fn record_typed<E: Entry>(&self, entry: E) {
-        let rejected = mutex_lock(&self.buffer).push_typed_entry(entry);
+        let rejected = mutex_lock(&self.inner.buffer).push_typed_entry(entry);
         drop(rejected);
     }
 }
@@ -506,7 +648,7 @@ impl ActiveRequestGuard {
     }
 
     pub(crate) fn finish(self) -> RequestData {
-        std::mem::take(&mut mutex_lock(&self.scope.buffer).data)
+        std::mem::take(&mut mutex_lock(&self.scope.inner.buffer).data)
     }
 }
 
@@ -534,7 +676,7 @@ pub(crate) fn active_scope(expected_nonce: Option<u64>) -> Option<RequestScope> 
 #[cfg(any(test, feature = "database"))]
 pub(crate) fn with_current_buffer<F: FnOnce(&mut ActiveBuffer)>(expected_nonce: Option<u64>, f: F) {
     if let Some(scope) = active_scope(expected_nonce) {
-        f(&mut mutex_lock(&scope.buffer));
+        f(&mut mutex_lock(&scope.inner.buffer));
     }
 }
 
@@ -583,15 +725,12 @@ impl LensStore {
 
     pub(crate) fn start_request(&self, started: Instant) -> (String, ActiveRequestGuard) {
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let buffer = Arc::new(Mutex::new(ActiveBuffer::new(
-            started,
-            self.max_entries_per_request,
-        )));
+        let inner = Arc::new(ScopeInner::new(started, self.max_entries_per_request));
 
         self.active_requests.fetch_add(1, Ordering::Relaxed);
         let scope = RequestScope {
             store_nonce: self.nonce,
-            buffer,
+            inner,
         };
         let id = format!("r{:x}-{req_id}", self.nonce & 0xffff);
         let guard = ActiveRequestGuard {
@@ -628,6 +767,18 @@ impl LensStore {
                 );
             }
         }
+    }
+
+    pub(crate) const fn nonce(&self) -> u64 {
+        self.nonce
+    }
+
+    /// Returns a [`LensLogLayer`] scoped to requests profiled by this store.
+    ///
+    /// Useful when installing a custom `tracing` subscriber outside [`laravel::Application::run`].
+    #[must_use]
+    pub fn log_layer(&self) -> LensLogLayer {
+        LensLogLayer::for_store(self)
     }
 
     /// Returns whether `request` is permitted to access Lens endpoints.
@@ -812,7 +963,6 @@ mod tests {
         let mut called = false;
         with_current_buffer(None, |_| called = true);
         assert!(!called);
-        crate::info("safe outside app");
         crate::record("k", Value::Null);
         crate::record_typed("typed");
     }
