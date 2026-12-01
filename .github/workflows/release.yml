@@ -43,7 +43,7 @@ jobs:
           cargo test
           cargo test --features database-sqlite
           node --check resources/assets/lens.js
-          node --test tests/lens_timeline.test.mjs
+          node --test tests/*.test.mjs
 
       - name: Authenticate with crates.io
         id: auth
