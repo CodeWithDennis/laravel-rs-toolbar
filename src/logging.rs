@@ -489,7 +489,7 @@ mod tests {
 
         impl fmt::Display for ReentrantDisplay {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                crate::info("reentrant log");
+                crate::record("reentrant", "inside-display");
                 f.write_str("formatted")
             }
         }
@@ -524,7 +524,7 @@ mod tests {
             .await;
 
         let snapshot = scope.into_snapshot();
-        assert_eq!(snapshot.messages.len(), 3);
+        assert_eq!(snapshot.messages.len(), 2);
 
         assert_eq!(snapshot.messages[0].level, MessageLevel::Warn);
         assert_eq!(
@@ -538,12 +538,15 @@ mod tests {
         assert_eq!(snapshot.messages[0].message, "retrying request");
         assert!(snapshot.messages[0].fields.is_empty());
 
-        // Reentrant display finishes without deadlocking
-        assert_eq!(snapshot.messages[1].message, "reentrant log");
-        assert_eq!(snapshot.messages[2].message, "outer");
+        // Reentrant Display recording finishes without deadlocking
+        assert_eq!(snapshot.messages[1].message, "outer");
         assert_eq!(
-            snapshot.messages[2].fields.get("val").map(String::as_str),
+            snapshot.messages[1].fields.get("val").map(String::as_str),
             Some("formatted")
+        );
+        assert_eq!(
+            snapshot.raw_entries("reentrant"),
+            &[serde_json::json!("inside-display")]
         );
     }
 

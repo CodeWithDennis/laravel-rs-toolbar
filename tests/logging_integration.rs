@@ -70,7 +70,6 @@ fn build_app(extra_env: &[(&str, &str)], provider: LensServiceProvider) -> Appli
                     }));
                     child.await.unwrap();
 
-                    laravel_rust_lens::debug("toolbar-only note");
                     "ok"
                 });
 
@@ -118,7 +117,6 @@ fn assert_full_request_messages(detail: &Value) {
             "deprecated endpoint",
             "payment gateway timed out",
             "spawned task log",
-            "toolbar-only note",
         ],
         "unexpected captured messages: {items:#?}"
     );
@@ -150,10 +148,6 @@ fn assert_full_request_messages(detail: &Value) {
     assert!(items[4]["fields"]["type"].is_string());
 
     assert_eq!(items[5]["target"], "app::worker");
-
-    assert_eq!(items[6]["level"], "debug");
-    assert!(items[6].get("target").is_none());
-    assert!(items[6].get("fields").is_none());
 }
 
 async fn assert_unhandled_error_captured(app: &Application) {

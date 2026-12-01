@@ -113,8 +113,7 @@ impl From<tracing::Level> for MessageLevel {
     }
 }
 
-/// Message captured from `tracing` / `laravel-rust` logging or recorded via
-/// [`crate::debug`], [`crate::info`], [`crate::warn`], or [`crate::error`].
+/// Message captured from `tracing` / `laravel-rust` logging.
 #[derive(Clone, Debug, Serialize)]
 #[non_exhaustive]
 pub struct LensMessage {
@@ -964,7 +963,6 @@ mod tests {
         let mut called = false;
         with_current_buffer(None, |_| called = true);
         assert!(!called);
-        crate::info("safe outside app");
         crate::record("k", Value::Null);
         crate::record_typed("typed");
     }

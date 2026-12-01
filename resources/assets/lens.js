@@ -419,7 +419,7 @@
     const messages = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : [];
     const truncated = Number(data?.truncated_count) || 0;
     if (!messages.length) {
-      return '<div class="empty">No messages logged. Emit <code>tracing::info!("...")</code> or call <code>laravel_rust_lens::info("...")</code> in a handler.</div>';
+      return '<div class="empty">No messages logged. Emit <code>tracing::info!("...")</code> in a handler.</div>';
     }
     const errCount = messages.filter((m) => m?.level === "error").length;
     const warnCount = messages.filter((m) => m?.level === "warn").length;

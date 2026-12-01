@@ -170,8 +170,7 @@ pub struct RequestSnapshot {
     pub response_headers: BTreeMap<String, Vec<String>>,
     /// Executed SQL queries captured during the request.
     pub queries: Vec<CapturedQuery>,
-    /// Messages captured from `tracing` / `laravel-rust` logging or recorded via
-    /// [`crate::debug`], [`crate::info`], [`crate::warn`], or [`crate::error`].
+    /// Messages captured from `tracing` / `laravel-rust` logging during the request.
     pub messages: Vec<LensMessage>,
     /// Timed spans recorded via [`crate::measure`].
     pub spans: Vec<TimelineSpan>,
@@ -502,9 +501,7 @@ impl Collector for RequestHeadersCollector {
     }
 }
 
-/// Built-in collector for messages captured from `laravel-rust`'s `tracing` logging
-/// pipeline as well as manual [`crate::debug`], [`crate::info`], [`crate::warn`], and
-/// [`crate::error`] calls.
+/// Built-in collector for messages captured from `laravel-rust`'s `tracing` logging pipeline.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct MessagesCollector {
@@ -535,10 +532,9 @@ impl MessagesCollector {
         }
     }
 
-    /// Disables automatic interception of `laravel-rust`'s `tracing` logging pipeline.
+    /// Disables automatic registration on `laravel-rust`'s `Registrar::logging()` pipeline.
     ///
-    /// Manual [`crate::debug`], [`crate::info`], [`crate::warn`], and [`crate::error`] calls
-    /// are still collected.
+    /// Useful when attaching [`LensStore::log_layer`] to a custom `tracing_subscriber` manually.
     #[must_use]
     pub const fn without_tracing(mut self) -> Self {
         self.capture_tracing = false;
