@@ -11,6 +11,7 @@ const SOURCE = readFileSync(new URL("../resources/assets/lens.js", import.meta.u
 function stubElement(id = "") {
   const listeners = {};
   const attrs = {};
+  const classes = new Set();
   return {
     id,
     innerHTML: "",
@@ -18,7 +19,15 @@ function stubElement(id = "") {
     value: "",
     hidden: false,
     style: {},
-    classList: { toggle() {}, contains: () => false },
+    classList: {
+      toggle(name, force) {
+        const on = force ?? !classes.has(name);
+        if (on) classes.add(name);
+        else classes.delete(name);
+        return on;
+      },
+      contains: (name) => classes.has(name),
+    },
     listeners,
     attrs,
     setAttribute: (k, v) => {
@@ -146,23 +155,33 @@ test("flags SQL repeated >= 3 times as N+1, but not pairs", async () => {
   assert.equal(allRows(panel.innerHTML), 3);
   assert.equal(n1Groups(panel.innerHTML), 1);
   assert.equal(dupGroups(panel.innerHTML), 1, "the repeated pair is an exact-duplicate group");
-  assert.equal(n1Runs(panel.innerHTML), 0, "a group starts collapsed");
+  assert.doesNotMatch(panel.innerHTML, /class="q-group open"/, "a group starts collapsed");
   assert.match(panel.innerHTML, />N\+1 ×3</);
   assert.match(panel.innerHTML, /title="This query ran 3 times, 4\.50ms in total"/);
   assert.match(panel.innerHTML, /data-action="toggle-n1" aria-pressed="false">3 N\+1 queries</);
 });
 
-test("a group expands to show each run and collapses again", async () => {
+test("a group expands in place and stays expanded across re-renders", async () => {
   const lens = await boot([nPlusOneRequest]);
-  await lens.click("toggle-group", { "data-group": `n1:${N1_SQL}` });
-  assert.equal(n1Runs(lens.qList.innerHTML), 3);
+  const group = { "data-group": `n1:${N1_SQL}` };
+  assert.equal(
+    n1Runs(lens.panel.innerHTML),
+    5,
+    "runs are always in the DOM so CSS can animate them",
+  );
+  assert.doesNotMatch(lens.panel.innerHTML, /class="q-group open"/);
+
+  const head = await lens.click("toggle-group", group);
+  assert.ok(head.classList.contains("open"), "the card gets the open class in place");
+  assert.equal(head.getAttribute("aria-expanded"), "true");
+
+  await lens.click("toggle-n1"); // any re-render keeps the group open
   assert.match(lens.qList.innerHTML, /class="q-group open"/);
-  assert.match(lens.qList.innerHTML, /aria-expanded="true"/);
 
-  await lens.click("toggle-group", { "data-group": `n1:${N1_SQL}` });
-  assert.equal(n1Runs(lens.qList.innerHTML), 0);
+  const closed = await lens.click("toggle-group", group);
+  assert.ok(!closed.classList.contains("open"));
+  assert.equal(closed.getAttribute("aria-expanded"), "false");
 });
-
 test("exact duplicates stack into an expandable orange card, different bindings do not", async () => {
   const bound = (query, value) => ({ ...sql(query), bindings: [{ value }] });
   const users = "select * from users where id = ?";
@@ -181,8 +200,11 @@ test("exact duplicates stack into an expandable orange card, different bindings 
   assert.equal(allRows(lens.panel.innerHTML), 2, "one duplicate card plus the distinct query");
   assert.equal(n1Groups(lens.panel.innerHTML), 0);
 
-  await lens.click("toggle-group", { "data-group": "dup:select * from users where id = ?\x011" });
-  assert.equal(n1Runs(lens.qList.innerHTML), 2);
+  const head = await lens.click("toggle-group", {
+    "data-group": "dup:select * from users where id = ?\x011",
+  });
+  assert.ok(head.classList.contains("open"));
+  assert.equal(n1Runs(lens.panel.innerHTML), 2);
 });
 
 test("no N+1 badge or summary button below the threshold", async () => {

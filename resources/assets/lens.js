@@ -278,7 +278,7 @@
         : `<span class="badge warn" title="${title}">Duplicate ×${count}</span>`;
       return `
           <div class="q-group${isN1 ? "" : " dup"}${open ? " open" : ""}">
-            <button type="button" class="q-group-head" data-action="toggle-group" data-group="${esc(id)}" aria-expanded="${open}" title="${open ? "Hide" : "Show"} ${runs.length} runs">
+            <button type="button" class="q-group-head" data-action="toggle-group" data-group="${esc(id)}" aria-expanded="${open}" title="Show or hide ${runs.length} runs">
               <span class="q-chevron" aria-hidden="true">›</span>
               <code class="q-sql">${esc(q.sql)}</code>
               <span class="q-meta">
@@ -288,7 +288,7 @@
               </span>
               ${sameLocation ? `<span class="q-loc mono q-group-loc">${esc(q.location)}</span>` : ""}
             </button>
-            ${open ? `<div class="q-runs">${runs.map((run) => renderRun(run, sameLocation)).join("")}</div>` : ""}
+            <div class="q-runs"><div class="q-runs-clip"><div class="q-runs-panel">${runs.map((run) => renderRun(run, sameLocation)).join("")}</div></div></div>
           </div>`;
     };
 
@@ -567,23 +567,32 @@
     .sep { opacity: 0.5; }
     .q-list { display: flex; flex-direction: column; gap: 6px; }
     .q-row { border: 1px solid var(--lens-border); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); }
-    .q-group { --grp-fg: var(--lens-err-fg); --grp-bg: var(--lens-err-bg); --edge: color-mix(in srgb, var(--grp-fg) 40%, var(--lens-border)); border: 1px solid var(--edge); border-left: 3px solid var(--grp-fg); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); transition: transform 0.12s, box-shadow 0.12s; }
+    .q-group { --grp-fg: var(--lens-err-fg); --grp-bg: var(--lens-err-bg); --edge: color-mix(in srgb, var(--grp-fg) 40%, var(--lens-border)); --ease: cubic-bezier(0.2, 0.8, 0.2, 1); border: 1px solid var(--edge); border-left: 3px solid var(--grp-fg); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); margin-bottom: 16px; box-shadow: 0 6px 0 -2px var(--lens-bg-bar), 0 7px 0 -2px var(--edge), 0 12px 0 -4px var(--lens-bg-bar), 0 13px 0 -4px var(--edge); transition: margin-bottom 0.25s var(--ease), box-shadow 0.25s var(--ease), transform 0.15s var(--ease), border-color 0.15s; }
     .q-group.dup { --grp-fg: var(--lens-warn-fg); --grp-bg: var(--lens-warn-bg); }
-    .q-group:not(.open) { margin-bottom: 16px; box-shadow: 0 6px 0 -2px var(--lens-bg-bar), 0 7px 0 -2px var(--edge), 0 12px 0 -4px var(--lens-bg-bar), 0 13px 0 -4px var(--edge); }
+    .q-group.open { margin-bottom: 0; box-shadow: 0 0 0 -2px transparent, 0 0 0 -2px transparent, 0 0 0 -4px transparent, 0 0 0 -4px transparent; }
     .q-group:not(.open):hover { transform: translateY(-1px); border-color: var(--grp-fg); }
     .q-group-head { appearance: none; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; border-radius: 4px; }
     .q-group-head:focus-visible { outline: 2px solid var(--grp-fg); outline-offset: 2px; }
-    .q-chevron { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 5px; background: var(--grp-bg); color: var(--grp-fg); font-size: 13px; line-height: 1; transition: transform 0.12s, background 0.12s; }
+    .q-chevron { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 5px; background: var(--grp-bg); color: var(--grp-fg); font-size: 13px; line-height: 1; transition: transform 0.25s var(--ease), background 0.15s, color 0.15s; }
     .q-group-head:hover .q-chevron { background: var(--grp-fg); color: var(--lens-bg-bar); }
     .q-group.open .q-chevron { transform: rotate(90deg); }
     .q-group-loc { width: 100%; padding-left: 26px; margin: 0; font-size: 11px; color: var(--lens-fg-muted); }
-    .q-runs { margin-top: 8px; padding: 2px 10px; border-radius: 6px; background: color-mix(in srgb, var(--grp-fg) 7%, transparent); }
-    .q-run { display: flex; align-items: center; gap: 10px; padding: 5px 0; }
+    .q-runs { display: grid; grid-template-rows: 0fr; visibility: hidden; transition: grid-template-rows 0.25s var(--ease), visibility 0s 0.25s; }
+    .q-group.open .q-runs { grid-template-rows: 1fr; visibility: visible; transition: grid-template-rows 0.25s var(--ease), visibility 0s; }
+    .q-runs-clip { overflow: hidden; min-height: 0; }
+    .q-runs-panel { margin-top: 8px; padding: 2px 10px; border-radius: 6px; background: color-mix(in srgb, var(--grp-fg) 7%, transparent); }
+    .q-run { display: flex; align-items: center; gap: 10px; padding: 5px 0; opacity: 0; transform: translateY(-4px); transition: opacity 0.2s var(--ease), transform 0.2s var(--ease); }
+    .q-group.open .q-run { opacity: 1; transform: none; }
+    .q-group.open .q-run:nth-child(2) { transition-delay: 0.03s; }
+    .q-group.open .q-run:nth-child(3) { transition-delay: 0.06s; }
+    .q-group.open .q-run:nth-child(4) { transition-delay: 0.09s; }
+    .q-group.open .q-run:nth-child(n + 5) { transition-delay: 0.12s; }
     .q-run + .q-run { border-top: 1px solid color-mix(in srgb, var(--grp-fg) 18%, transparent); }
     .q-run .q-idx { min-width: 18px; text-align: right; }
     .q-run-main { flex: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
     .q-run .bindings { margin: 0; padding: 0; }
     .q-run .q-loc { margin: 0; padding: 0; }
+    @media (prefers-reduced-motion: reduce) { .q-group, .q-runs, .q-run, .q-chevron { transition: none; } }
     .q-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; }
     .q-idx { color: var(--lens-fg-muted); font-size: 11px; min-width: 18px; }
     .q-sql { flex: 1; min-width: 180px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; color: var(--lens-fg); white-space: pre-wrap; word-break: break-word; }
@@ -1046,16 +1055,20 @@
       }
       return;
     }
-    if (action === "toggle-dups" || action === "toggle-n1" || action === "toggle-group") {
-      if (action === "toggle-group") {
-        const group = target.getAttribute("data-group");
-        if (!state.expandedGroups.delete(group)) state.expandedGroups.add(group);
-      } else {
-        const key = action === "toggle-dups" ? "duplicatesOnly" : "nPlusOneOnly";
-        state[key] = !state[key];
-        target.classList.toggle("active", state[key]);
-        target.setAttribute("aria-pressed", String(state[key]));
-      }
+    if (action === "toggle-group") {
+      // Toggle in place (no re-render) so the CSS transition can run.
+      const group = target.getAttribute("data-group");
+      const open = !state.expandedGroups.delete(group);
+      if (open) state.expandedGroups.add(group);
+      target.closest(".q-group")?.classList.toggle("open", open);
+      target.setAttribute("aria-expanded", String(open));
+      return;
+    }
+    if (action === "toggle-dups" || action === "toggle-n1") {
+      const key = action === "toggle-dups" ? "duplicatesOnly" : "nPlusOneOnly";
+      state[key] = !state[key];
+      target.classList.toggle("active", state[key]);
+      target.setAttribute("aria-pressed", String(state[key]));
       const list = el.panel.querySelector("#q-list");
       const detail = selectedDetail();
       const queries = detail?.collectors?.find((c) => c.id === "queries");
