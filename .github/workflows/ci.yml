@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Rust & JS Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Check (default, sqlite, all-features)
+        run: |
+          cargo check
+          cargo check --features database-sqlite
+          cargo check --all-features
+
+      - name: Clippy
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features database-sqlite -- -D warnings
+
+      - name: Test
+        run: |
+          cargo test
+          cargo test --features database-sqlite
+
+      - name: Docs
+        run: cargo doc --no-deps --features database-sqlite
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: JS Syntax & Biome
+        run: |
+          node --check resources/assets/lens.js
+          npx --yes @biomejs/biome@2.6.9 check resources/assets/lens.js
+
+      - name: Package Dry Run
+        run: cargo publish --dry-run
