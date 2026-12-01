@@ -79,9 +79,12 @@ async function boot(requests) {
     return json({ id: r.id, collectors: [{ id: "queries", data: r }] });
   };
 
+  const timers = [];
   const win = {
     innerHeight: 1000,
     fetch,
+    setTimeout: (fn) => timers.push(fn),
+    clearTimeout() {},
     localStorage: {
       getItem: (k) =>
         ({ laravel_rust_lens_open: "true", laravel_rust_lens_tab: "queries" })[k] ?? null,
@@ -107,12 +110,16 @@ async function boot(requests) {
   await settle();
 
   const panel = elements.panel;
+  panel.getBoundingClientRect = () => ({ top: 280 });
   // Rows are re-rendered into #q-list when a filter toggles.
   panel.querySelector = (sel) => (sel === "#q-list" ? qList : null);
   return {
     panel,
     qList,
-    async click(action, attrs = {}) {
+    flushTimers() {
+      while (timers.length) timers.shift()();
+    },
+    async click(action, attrs = {}, { rectTop = 300 } = {}) {
       const button = stubElement();
       button.setAttribute("data-action", action);
       for (const [name, value] of Object.entries(attrs)) button.setAttribute(name, value);
@@ -129,6 +136,10 @@ async function boot(requests) {
       button.closest = (selector) => (selector === ".q-group" ? card : button);
       button.focus = () => {
         button.focused = true;
+      };
+      button.getBoundingClientRect = () => ({ top: rectTop });
+      button.scrollIntoView = (options) => {
+        button.scrolledTo = options;
       };
       await shadow.listeners.click({ target: button });
       return button;
@@ -546,4 +557,23 @@ test("the tooltip pluralises", async () => {
   ]);
   lens.setFilter("f0.rs");
   assert.match(lens.qList.innerHTML, /title="Show or hide 1 run"/);
+});
+
+test("collapsing a card whose pinned header ended up above the panel scrolls it back into view", async () => {
+  const lens = await boot([{ id: "a", statements: repeat(POSTS, 3) }]);
+  const id = groupId(lens.panel.innerHTML);
+  await lens.click("toggle-group", { "data-group": id });
+
+  const visible = await lens.click("toggle-group", { "data-group": id }, { rectTop: 300 });
+  lens.flushTimers();
+  assert.equal(
+    visible.scrolledTo,
+    undefined,
+    "header still inside the panel: leave the scroll alone",
+  );
+
+  await lens.click("toggle-group", { "data-group": id });
+  const hidden = await lens.click("toggle-group", { "data-group": id }, { rectTop: 215 });
+  lens.flushTimers();
+  assert.equal(hidden.scrolledTo?.block, "nearest");
 });

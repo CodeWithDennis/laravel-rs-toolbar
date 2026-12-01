@@ -611,8 +611,8 @@
     .q-group.dup { --grp-fg: var(--lens-warn-fg); --grp-bg: var(--lens-warn-bg); --grp-strong: var(--lens-warn-strong); }
     .q-group:hover, .q-group.open { border-color: color-mix(in srgb, var(--grp-fg) 55%, var(--lens-border)); }
     .q-group-head { appearance: none; display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px 12px 8px 8px; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-    .q-group-head:hover { background: color-mix(in srgb, var(--grp-fg) 5%, transparent); }
-    .q-group.open .q-group-head { position: sticky; top: 0; z-index: 1; background: var(--lens-bg-bar); }
+    /* top matches .panel's 10px padding so rows never show above the pinned header */
+    .q-group.open .q-group-head { position: sticky; top: -10px; z-index: 1; background: var(--lens-bg-bar); border-bottom: 1px solid transparent; }
     .q-group-head:focus-visible { outline: 2px solid var(--grp-fg); outline-offset: -2px; }
     .q-tile { flex: none; display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 44px; height: 40px; padding: 0 6px; border-radius: 8px; background: var(--grp-bg); color: var(--grp-strong); line-height: 1.1; }
     .q-tile b { font: 700 14px ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -1136,7 +1136,16 @@
       // `inert` takes collapsed runs out of the tab order and a11y tree immediately, while the
       // CSS height transition is still running; focus goes back to the header.
       target.closest(".q-group")?.querySelector?.(".q-runs")?.toggleAttribute?.("inert", !open);
-      if (!open) target.focus?.();
+      if (!open) {
+        target.focus?.();
+        // Collapsing a long card shrinks the list under the pinned header; once the height
+        // transition is done, bring the header back into view if it was left above the panel.
+        setTimeout(() => {
+          const top = target.getBoundingClientRect?.().top;
+          if (top < el.panel.getBoundingClientRect?.().top)
+            target.scrollIntoView?.({ block: "nearest" });
+        }, 320);
+      }
       return;
     }
     if (action === "toggle-dups" || action === "toggle-n1") {
