@@ -172,6 +172,7 @@
   function findNPlusOne(statements) {
     const groups = new Map();
     for (const q of statements) {
+      if (typeof q?.sql !== "string" || !q.sql) continue;
       const group = groups.get(q.sql) || { count: 0, ms: 0 };
       group.count += 1;
       group.ms += Number(q.elapsed_ms) || 0;
@@ -186,6 +187,8 @@
   function renderQueryRows(data) {
     const statements = Array.isArray(data?.statements) ? data.statements : [];
     const nPlusOne = findNPlusOne(statements);
+    // Lens stops capturing past its limit, so a truncated request may have run more.
+    const atLeast = Number(data?.truncated_count ?? 0) > 0 ? "≥" : "";
     const exactCounts = new Map();
     for (const q of statements) {
       const key = queryKey(q);
@@ -205,7 +208,7 @@
       })
       .filter(({ q, dup, n1 }) => {
         if (state.duplicatesOnly && !dup) return false;
-        if (state.nPlusOneOnly && !n1) return false;
+        if (state.nPlusOneOnly && nPlusOne.size && !n1) return false;
         if (!needle) return true;
         const sql = String(q.sql ?? "").toLowerCase();
         const loc = String(q.location ?? "").toLowerCase();
@@ -240,7 +243,7 @@
               <code class="q-sql">${esc(q.sql)}</code>
               <div class="q-meta">
                 ${dup ? '<span class="badge warn">Duplicate</span>' : ""}
-                ${n1 ? `<span class="badge err" title="This query ran ${n1.count} times, ${formatMs(n1.ms)} in total">N+1 ×${n1.count}</span>` : ""}
+                ${n1 ? `<span class="badge err" title="This query ran ${atLeast ? "at least " : ""}${n1.count} times, ${formatMs(n1.ms)} in total">N+1 ×${atLeast}${n1.count}</span>` : ""}
                 <span class="badge">${esc(q.connection)} · ${esc(q.driver)}</span>
                 <span class="badge mono">${formatMs(q.elapsed_ms)}</span>
                 <button type="button" class="copy-btn" data-copy-idx="${idx}" title="Copy SQL">Copy</button>
@@ -285,7 +288,7 @@
           }
           ${
             nPlusOneCount > 0
-              ? `<span class="sep">·</span><button type="button" class="badge-btn err ${state.nPlusOneOnly ? "active" : ""}" data-action="toggle-n1" aria-pressed="${state.nPlusOneOnly}">${esc(nPlusOneCount)} N+1 ${nPlusOneCount === 1 ? "query" : "queries"}</button>`
+              ? `<span class="sep">·</span><button type="button" class="badge-btn err ${state.nPlusOneOnly ? "active" : ""}" data-action="toggle-n1" aria-pressed="${state.nPlusOneOnly}">${esc(nPlusOneCount)} N+1 queries</button>`
               : ""
           }
           ${
