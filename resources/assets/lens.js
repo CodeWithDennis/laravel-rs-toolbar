@@ -97,6 +97,8 @@
       .replace(/'/g, "&#39;");
   }
 
+  const elapsed = (q) => Number(q?.elapsed_ms) || 0;
+
   function formatMs(ms) {
     if (typeof ms !== "number" || Number.isNaN(ms)) return "0ms";
     return ms < 1 ? `${Math.round(ms * 1000)}µs` : `${ms.toFixed(2)}ms`;
@@ -176,7 +178,7 @@
       if (typeof q?.sql !== "string" || !q.sql) continue;
       const group = groups.get(q.sql) || { count: 0, ms: 0 };
       group.count += 1;
-      group.ms += Number(q.elapsed_ms) || 0;
+      group.ms += elapsed(q);
       groups.set(q.sql, group);
     }
     for (const [sql, group] of groups) {
@@ -200,18 +202,11 @@
     const filtered = statements
       .map((q, idx) => {
         const key = queryKey(q);
-        return {
-          q,
-          idx,
-          dup: key !== null && (exactCounts.get(key) || 0) > 1,
-          n1: nPlusOne.get(q.sql),
-          // Runs of the same N+1 or exact-duplicate query stack into one card.
-          group: nPlusOne.has(q.sql)
-            ? `n1:${q.sql}`
-            : q?.sql && key !== null && (exactCounts.get(key) || 0) > 1
-              ? `dup:${key}`
-              : null,
-        };
+        const dup = key !== null && (exactCounts.get(key) || 0) > 1;
+        const n1 = nPlusOne.get(q.sql);
+        // Repeats of the same N+1 or exact-duplicate query collapse into one card.
+        const group = n1 ? `n1:${q.sql}` : dup && q.sql ? `dup:${key}` : null;
+        return { q, idx, dup, n1, group };
       })
       .filter(({ q, dup, n1 }) => {
         if (state.duplicatesOnly && !dup) return false;
@@ -267,18 +262,16 @@
       const isN1 = id.startsWith("n1:");
       const open = state.expandedGroups.has(id);
       const sameLocation = runs.every((r) => r.q.location === q.location);
-      const totalMs = isN1
-        ? n1.ms
-        : runs.reduce((sum, r) => sum + (Number(r.q.elapsed_ms) || 0), 0);
+      const totalMs = isN1 ? n1.ms : runs.reduce((sum, r) => sum + elapsed(r.q), 0);
       const count = isN1 ? n1.count : runs.length;
       const title = isN1
         ? `This query ran ${atLeast ? "at least " : ""}${count} times, ${formatMs(totalMs)} in total`
         : `Same SQL and bindings ran ${count} times, ${formatMs(totalMs)} in total`;
-      const maxMs = Math.max(...runs.map((r) => Number(r.q.elapsed_ms) || 0), 0.001);
+      const maxMs = Math.max(...runs.map((r) => elapsed(r.q)), 0.001);
       const spark = runs
         .slice(0, 12)
         .map((r, i) => {
-          const h = Math.max(2, Math.round(((Number(r.q.elapsed_ms) || 0) / maxMs) * 18));
+          const h = Math.max(2, Math.round((elapsed(r.q) / maxMs) * 18));
           return `<rect x="${i * 5}" y="${20 - h}" width="3" height="${h}" rx="1"/>`;
         })
         .join("");
@@ -308,7 +301,7 @@
                   ${bindingsHtml(run.q)}
                   ${sameLocation ? "" : `<span class="q-loc mono">${esc(run.q.location)}</span>`}
                 </span>
-                <svg class="q-bar" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect width="${Math.max(2, Math.round(((Number(run.q.elapsed_ms) || 0) / maxMs) * 100))}" height="4" rx="2"/></svg>
+                <svg class="q-bar" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect width="${Math.max(2, Math.round((elapsed(run.q) / maxMs) * 100))}" height="4" rx="2"/></svg>
                 <span class="q-run-ms mono">${formatMs(run.q.elapsed_ms)}</span>
                 ${copyBtn(run.idx)}
               </div>`;
@@ -316,7 +309,9 @@
     // A group's runs collect under its first appearance in the list.
     const groups = new Map();
     for (const item of visible) {
-      if (item.group) groups.set(item.group, [...(groups.get(item.group) || []), item]);
+      if (!item.group) continue;
+      if (!groups.has(item.group)) groups.set(item.group, []);
+      groups.get(item.group).push(item);
     }
     const rows = visible
       .map((item) => {

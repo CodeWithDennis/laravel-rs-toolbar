@@ -8,7 +8,7 @@ A lightweight developer inspector toolbar for [`laravel-rust`](https://crates.io
 
 When enabled in local development, `laravel-rust-lens` injects a collapsible toolbar at the bottom of your HTML pages and profiles every request in real time:
 
-- **SQL Queries** *(with the `database` feature)* — Captures queries, bindings, duration, `file.rs:line` call sites, and highlights duplicate / N+1 queries.
+- **SQL Queries** *(with the `database` feature)* — Captures queries, bindings, duration, `file.rs:line` call sites, and groups repeated queries into expandable cards: **N+1** (same SQL, repeated 3+ times) in red and exact **duplicates** in orange, each with a count, total time, duration sparkline and per-run breakdown.
 - **Route & Inertia** — Shows method, status, matched route, handler, parameters, and active Inertia component.
 - **Request & Response** — Inspects headers with automatic redaction for cookies, tokens, and secrets.
 - **Messages** — Log entries directly into the current request with `info()`, `warn()`, and `error()`.
