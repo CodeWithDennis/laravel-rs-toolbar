@@ -52,6 +52,7 @@
     dark: null,
     queryFilter: "",
     duplicatesOnly: false,
+    nPlusOneOnly: false,
     clearSeq: 0,
     listError: null,
     lastTabsHtml: "",
@@ -164,8 +165,27 @@
     return `${String(q.sql ?? "")}\x01${bindings.map((b) => String(b.value)).join("\0")}`;
   }
 
+  // Statements with identical SQL repeated at least this many times are flagged as N+1.
+  const N_PLUS_ONE_THRESHOLD = 3;
+
+  // Groups statements by SQL and returns the groups that repeat enough to look like N+1.
+  function findNPlusOne(statements) {
+    const groups = new Map();
+    for (const q of statements) {
+      const group = groups.get(q.sql) || { count: 0, ms: 0 };
+      group.count += 1;
+      group.ms += Number(q.elapsed_ms) || 0;
+      groups.set(q.sql, group);
+    }
+    for (const [sql, group] of groups) {
+      if (group.count < N_PLUS_ONE_THRESHOLD) groups.delete(sql);
+    }
+    return groups;
+  }
+
   function renderQueryRows(data) {
     const statements = Array.isArray(data?.statements) ? data.statements : [];
+    const nPlusOne = findNPlusOne(statements);
     const exactCounts = new Map();
     for (const q of statements) {
       const key = queryKey(q);
@@ -176,10 +196,16 @@
     const filtered = statements
       .map((q, idx) => {
         const key = queryKey(q);
-        return { q, idx, dup: key !== null && (exactCounts.get(key) || 0) > 1 };
+        return {
+          q,
+          idx,
+          dup: key !== null && (exactCounts.get(key) || 0) > 1,
+          n1: nPlusOne.get(q.sql),
+        };
       })
-      .filter(({ q, dup }) => {
+      .filter(({ q, dup, n1 }) => {
         if (state.duplicatesOnly && !dup) return false;
+        if (state.nPlusOneOnly && !n1) return false;
         if (!needle) return true;
         const sql = String(q.sql ?? "").toLowerCase();
         const loc = String(q.location ?? "").toLowerCase();
@@ -194,7 +220,7 @@
     const hiddenCount = filtered.length - visible.length;
 
     const rows = visible
-      .map(({ q, idx, dup }) => {
+      .map(({ q, idx, dup, n1 }) => {
         const bindings =
           Array.isArray(q.bindings) && q.bindings.length
             ? `<div class="bindings">${q.bindings
@@ -208,12 +234,13 @@
                 .join("")}</div>`
             : "";
         return `
-          <div class="q-row ${dup ? "q-dup" : ""}">
+          <div class="q-row ${dup || n1 ? "q-dup" : ""}">
             <div class="q-top">
               <span class="q-idx">${idx + 1}</span>
               <code class="q-sql">${esc(q.sql)}</code>
               <div class="q-meta">
                 ${dup ? '<span class="badge warn">Duplicate</span>' : ""}
+                ${n1 ? `<span class="badge warn" title="This query ran ${n1.count} times, ${formatMs(n1.ms)} in total">N+1 ×${n1.count}</span>` : ""}
                 <span class="badge">${esc(q.connection)} · ${esc(q.driver)}</span>
                 <span class="badge mono">${formatMs(q.elapsed_ms)}</span>
                 <button type="button" class="copy-btn" data-copy-idx="${idx}" title="Copy SQL">Copy</button>
@@ -242,6 +269,8 @@
     const dupCount = Number(data?.duplicate_count ?? 0);
     const similarCount = Number(data?.similar_count ?? 0);
     const truncCount = Number(data?.truncated_count ?? 0);
+    let nPlusOneCount = 0;
+    for (const group of findNPlusOne(statements).values()) nPlusOneCount += group.count;
 
     return `
       <div class="q-summary">
@@ -252,6 +281,11 @@
           ${
             dupCount > 0
               ? `<span class="sep">·</span><button type="button" class="badge-btn ${state.duplicatesOnly ? "active" : ""}" data-action="toggle-dups" aria-pressed="${state.duplicatesOnly}">${esc(dupCount)} ${dupCount === 1 ? "duplicate" : "duplicates"}</button>`
+              : ""
+          }
+          ${
+            nPlusOneCount > 0
+              ? `<span class="sep">·</span><button type="button" class="badge-btn ${state.nPlusOneOnly ? "active" : ""}" data-action="toggle-n1" aria-pressed="${state.nPlusOneOnly}">${esc(nPlusOneCount)} N+1 ${nPlusOneCount === 1 ? "query" : "queries"}</button>`
               : ""
           }
           ${
@@ -930,10 +964,11 @@
       }
       return;
     }
-    if (action === "toggle-dups") {
-      state.duplicatesOnly = !state.duplicatesOnly;
-      target.classList.toggle("active", state.duplicatesOnly);
-      target.setAttribute("aria-pressed", String(state.duplicatesOnly));
+    if (action === "toggle-dups" || action === "toggle-n1") {
+      const key = action === "toggle-dups" ? "duplicatesOnly" : "nPlusOneOnly";
+      state[key] = !state[key];
+      target.classList.toggle("active", state[key]);
+      target.setAttribute("aria-pressed", String(state[key]));
       const list = el.panel.querySelector("#q-list");
       const detail = selectedDetail();
       const queries = detail?.collectors?.find((c) => c.id === "queries");
