@@ -29,9 +29,11 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["rt"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "env-filter"] }
 
 [dev-dependencies]
 laravel-rust = { version = "0.1.1", features = ["database-sqlite"] }
+log = "0.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [lints.rust]
