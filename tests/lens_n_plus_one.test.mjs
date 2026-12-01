@@ -156,7 +156,7 @@ test("flags SQL repeated >= 3 times as N+1, but not pairs", async () => {
   assert.equal(n1Groups(panel.innerHTML), 1);
   assert.equal(dupGroups(panel.innerHTML), 1, "the repeated pair is an exact-duplicate group");
   assert.doesNotMatch(panel.innerHTML, /class="q-group open"/, "a group starts collapsed");
-  assert.match(panel.innerHTML, />N\+1 ×3</);
+  assert.match(panel.innerHTML, /<b>3×<\/b><i>N\+1<\/i>/);
   assert.match(panel.innerHTML, /title="This query ran 3 times, 4\.50ms in total"/);
   assert.match(panel.innerHTML, /data-action="toggle-n1" aria-pressed="false">3 N\+1 queries</);
 });
@@ -196,7 +196,7 @@ test("exact duplicates stack into an expandable orange card, different bindings 
     },
   ]);
   assert.equal(dupGroups(lens.panel.innerHTML), 1);
-  assert.match(lens.panel.innerHTML, />Duplicate ×2</);
+  assert.match(lens.panel.innerHTML, /<b>2×<\/b><i>Dup<\/i>/);
   assert.equal(allRows(lens.panel.innerHTML), 2, "one duplicate card plus the distinct query");
   assert.equal(n1Groups(lens.panel.innerHTML), 0);
 
@@ -215,7 +215,7 @@ test("no N+1 badge or summary button below the threshold", async () => {
 
 test("truncated requests show the count as a lower bound (≥)", async () => {
   const { panel } = await boot([{ ...nPlusOneRequest, truncated_count: 5 }]);
-  assert.match(panel.innerHTML, />N\+1 ×≥3</);
+  assert.match(panel.innerHTML, /<b>≥3×<\/b>/);
   assert.match(panel.innerHTML, /title="This query ran at least 3 times/);
 });
 

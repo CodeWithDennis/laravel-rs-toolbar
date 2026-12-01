@@ -259,7 +259,8 @@
             <div class="q-loc mono">${esc(q.location)}${q.joined_transaction ? " · in transaction" : ""}</div>
           </div>`;
 
-    // One stacked card per group of repeated queries: the SQL once, each run revealed on expand.
+    // One card per group of repeated queries: a count tile, the SQL once, a sparkline of the
+    // run durations, and the individual runs on expand.
     // N+1 groups (same SQL, different bindings) are red; exact duplicates are orange.
     const renderGroup = (id, runs) => {
       const { q, n1 } = runs[0];
@@ -273,33 +274,42 @@
       const title = isN1
         ? `This query ran ${atLeast ? "at least " : ""}${count} times, ${formatMs(totalMs)} in total`
         : `Same SQL and bindings ran ${count} times, ${formatMs(totalMs)} in total`;
-      const badge = isN1
-        ? `<span class="badge err" title="${title}">N+1 ×${atLeast}${count}</span>`
-        : `<span class="badge warn" title="${title}">Duplicate ×${count}</span>`;
+      const maxMs = Math.max(...runs.map((r) => Number(r.q.elapsed_ms) || 0), 0.001);
+      const spark = runs
+        .slice(0, 12)
+        .map((r, i) => {
+          const h = Math.max(2, Math.round(((Number(r.q.elapsed_ms) || 0) / maxMs) * 18));
+          return `<rect x="${i * 5}" y="${20 - h}" width="3" height="${h}" rx="1"/>`;
+        })
+        .join("");
+      const sub = [sameLocation ? esc(q.location) : "", `${esc(q.connection)} · ${esc(q.driver)}`]
+        .filter(Boolean)
+        .join(" · ");
       return `
           <div class="q-group${isN1 ? "" : " dup"}${open ? " open" : ""}">
             <button type="button" class="q-group-head" data-action="toggle-group" data-group="${esc(id)}" aria-expanded="${open}" title="Show or hide ${runs.length} runs">
-              <span class="q-chevron" aria-hidden="true">›</span>
-              <code class="q-sql">${esc(q.sql)}</code>
-              <span class="q-meta">
-                ${badge}
-                <span class="badge">${esc(q.connection)} · ${esc(q.driver)}</span>
-                <span class="badge mono">${formatMs(totalMs)} total</span>
+              <span class="q-tile" title="${title}"><b>${isN1 ? atLeast : ""}${count}×</b><i>${isN1 ? "N+1" : "Dup"}</i></span>
+              <span class="q-group-main">
+                <code class="q-sql">${esc(q.sql)}</code>
+                <span class="q-group-sub mono">${sub}</span>
               </span>
-              ${sameLocation ? `<span class="q-loc mono q-group-loc">${esc(q.location)}</span>` : ""}
+              <svg class="q-spark" width="${Math.min(runs.length, 12) * 5 - 2}" height="20" aria-hidden="true">${spark}</svg>
+              <span class="q-total"><b>${formatMs(totalMs)}</b><i>total</i></span>
+              <span class="q-chevron" aria-hidden="true">›</span>
             </button>
-            <div class="q-runs"><div class="q-runs-clip"><div class="q-runs-panel">${runs.map((run) => renderRun(run, sameLocation)).join("")}</div></div></div>
+            <div class="q-runs"><div class="q-runs-clip"><div class="q-runs-panel">${runs.map((run) => renderRun(run, sameLocation, maxMs)).join("")}</div></div></div>
           </div>`;
     };
 
-    const renderRun = (run, sameLocation) => `
+    const renderRun = (run, sameLocation, maxMs) => `
               <div class="q-run">
                 <span class="q-idx">${run.idx + 1}</span>
                 <span class="q-run-main">
                   ${bindingsHtml(run.q)}
                   ${sameLocation ? "" : `<span class="q-loc mono">${esc(run.q.location)}</span>`}
                 </span>
-                <span class="badge mono">${formatMs(run.q.elapsed_ms)}</span>
+                <svg class="q-bar" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect width="${Math.max(2, Math.round(((Number(run.q.elapsed_ms) || 0) / maxMs) * 100))}" height="4" rx="2"/></svg>
+                <span class="q-run-ms mono">${formatMs(run.q.elapsed_ms)}</span>
                 ${copyBtn(run.idx)}
               </div>`;
 
@@ -567,32 +577,46 @@
     .sep { opacity: 0.5; }
     .q-list { display: flex; flex-direction: column; gap: 6px; }
     .q-row { border: 1px solid var(--lens-border); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); }
-    .q-group { --grp-fg: var(--lens-err-fg); --grp-bg: var(--lens-err-bg); --edge: color-mix(in srgb, var(--grp-fg) 40%, var(--lens-border)); --ease: cubic-bezier(0.2, 0.8, 0.2, 1); border: 1px solid var(--edge); border-left: 3px solid var(--grp-fg); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); margin-bottom: 16px; box-shadow: 0 6px 0 -2px var(--lens-bg-bar), 0 7px 0 -2px var(--edge), 0 12px 0 -4px var(--lens-bg-bar), 0 13px 0 -4px var(--edge); transition: margin-bottom 0.25s var(--ease), box-shadow 0.25s var(--ease), transform 0.15s var(--ease), border-color 0.15s; }
+    .q-group { --grp-fg: var(--lens-err-fg); --grp-bg: var(--lens-err-bg); --ease: cubic-bezier(0.2, 0.8, 0.2, 1); border: 1px solid var(--lens-border); border-radius: 10px; background: var(--lens-bg-bar); overflow: hidden; transition: border-color 0.15s, background 0.15s; }
     .q-group.dup { --grp-fg: var(--lens-warn-fg); --grp-bg: var(--lens-warn-bg); }
-    .q-group.open { margin-bottom: 0; box-shadow: 0 0 0 -2px transparent, 0 0 0 -2px transparent, 0 0 0 -4px transparent, 0 0 0 -4px transparent; }
-    .q-group:not(.open):hover { transform: translateY(-1px); border-color: var(--grp-fg); }
-    .q-group-head { appearance: none; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; border-radius: 4px; }
-    .q-group-head:focus-visible { outline: 2px solid var(--grp-fg); outline-offset: 2px; }
-    .q-chevron { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 5px; background: var(--grp-bg); color: var(--grp-fg); font-size: 13px; line-height: 1; transition: transform 0.25s var(--ease), background 0.15s, color 0.15s; }
-    .q-group-head:hover .q-chevron { background: var(--grp-fg); color: var(--lens-bg-bar); }
-    .q-group.open .q-chevron { transform: rotate(90deg); }
-    .q-group-loc { width: 100%; padding-left: 26px; margin: 0; font-size: 11px; color: var(--lens-fg-muted); }
+    .q-group:hover, .q-group.open { border-color: color-mix(in srgb, var(--grp-fg) 55%, var(--lens-border)); }
+    .q-group-head { appearance: none; display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px 12px 8px 8px; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+    .q-group-head:hover { background: color-mix(in srgb, var(--grp-fg) 5%, transparent); }
+    .q-group-head:focus-visible { outline: 2px solid var(--grp-fg); outline-offset: -2px; }
+    .q-tile { flex: none; display: flex; flex-direction: column; align-items: center; justify-content: center; width: 44px; height: 40px; border-radius: 8px; background: var(--grp-bg); color: var(--grp-fg); line-height: 1.1; }
+    .q-tile b { font: 700 14px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .q-tile i { font-style: normal; font-size: 9px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; opacity: 0.85; }
+    .q-group-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+    .q-group-sub { font-size: 11px; color: var(--lens-fg-muted); overflow-wrap: anywhere; }
+    .q-spark { flex: none; }
+    .q-spark rect, .q-bar rect { fill: var(--grp-fg); }
+    .q-spark rect { opacity: 0.7; }
+    .q-total { flex: none; display: flex; flex-direction: column; align-items: flex-end; min-width: 56px; line-height: 1.2; }
+    .q-total b { font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--lens-fg); }
+    .q-total i { font-style: normal; font-size: 10px; color: var(--lens-fg-muted); }
+    .q-chevron { flex: none; width: 16px; text-align: center; color: var(--lens-fg-muted); font-size: 16px; line-height: 1; transition: transform 0.25s var(--ease), color 0.15s; }
+    .q-group-head:hover .q-chevron { color: var(--grp-fg); }
+    .q-group.open .q-chevron { transform: rotate(90deg); color: var(--grp-fg); }
     .q-runs { display: grid; grid-template-rows: 0fr; visibility: hidden; transition: grid-template-rows 0.25s var(--ease), visibility 0s 0.25s; }
     .q-group.open .q-runs { grid-template-rows: 1fr; visibility: visible; transition: grid-template-rows 0.25s var(--ease), visibility 0s; }
     .q-runs-clip { overflow: hidden; min-height: 0; }
-    .q-runs-panel { margin-top: 8px; padding: 2px 10px; border-radius: 6px; background: color-mix(in srgb, var(--grp-fg) 7%, transparent); }
-    .q-run { display: flex; align-items: center; gap: 10px; padding: 5px 0; opacity: 0; transform: translateY(-4px); transition: opacity 0.2s var(--ease), transform 0.2s var(--ease); }
+    .q-runs-panel { padding: 2px 12px 6px 64px; border-top: 1px solid var(--lens-border); }
+    .q-run { display: flex; align-items: center; gap: 12px; padding: 6px 0; opacity: 0; transform: translateY(-4px); transition: opacity 0.2s var(--ease), transform 0.2s var(--ease); }
     .q-group.open .q-run { opacity: 1; transform: none; }
     .q-group.open .q-run:nth-child(2) { transition-delay: 0.03s; }
     .q-group.open .q-run:nth-child(3) { transition-delay: 0.06s; }
     .q-group.open .q-run:nth-child(4) { transition-delay: 0.09s; }
     .q-group.open .q-run:nth-child(n + 5) { transition-delay: 0.12s; }
-    .q-run + .q-run { border-top: 1px solid color-mix(in srgb, var(--grp-fg) 18%, transparent); }
+    .q-run + .q-run { border-top: 1px solid color-mix(in srgb, var(--lens-border) 60%, transparent); }
     .q-run .q-idx { min-width: 18px; text-align: right; }
     .q-run-main { flex: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
     .q-run .bindings { margin: 0; padding: 0; }
     .q-run .q-loc { margin: 0; padding: 0; }
-    @media (prefers-reduced-motion: reduce) { .q-group, .q-runs, .q-run, .q-chevron { transition: none; } }
+    .q-bar { flex: none; width: 90px; height: 4px; border-radius: 2px; background: color-mix(in srgb, var(--grp-fg) 12%, transparent); }
+    .q-bar rect { transform-box: fill-box; transform-origin: left; transform: scaleX(0); transition: transform 0.4s var(--ease) 0.08s; }
+    .q-group.open .q-bar rect { transform: scaleX(1); }
+    .q-run-ms { flex: none; min-width: 48px; text-align: right; font-size: 11px; color: var(--lens-fg-muted); }
+    @media (prefers-reduced-motion: reduce) { .q-group, .q-runs, .q-run, .q-chevron, .q-bar rect { transition: none; } }
     .q-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; }
     .q-idx { color: var(--lens-fg-muted); font-size: 11px; min-width: 18px; }
     .q-sql { flex: 1; min-width: 180px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; color: var(--lens-fg); white-space: pre-wrap; word-break: break-word; }
