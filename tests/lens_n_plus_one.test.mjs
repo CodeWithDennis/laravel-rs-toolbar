@@ -250,11 +250,13 @@ test("bindings that only differ by separators are not mistaken for exact duplica
   assert.equal(plainRows(panel.innerHTML), 4);
 });
 
-test("missing, zero, negative or non-finite timings never leak NaN or Infinity into the markup", async () => {
+test("missing, zero, negative or non-finite timings never leak NaN, Infinity or negative durations", async () => {
   const odd = [undefined, 0, -3, Number.POSITIVE_INFINITY, "oops"].flatMap((ms, i) =>
     repeat(`select ${i}`, 3, (n) => ({ values: [n], ms })),
   );
-  const { panel } = await boot([{ id: "a", statements: odd.map((s) => ({ ...s })) }]);
+  const plain = [undefined, -3, Number.POSITIVE_INFINITY].map((ms, i) => q(`plain ${i}`, { ms }));
+  const { panel } = await boot([{ id: "a", statements: [...odd, ...plain] }]);
+  assert.equal(plainRows(panel.innerHTML), 3, "plain rows are covered too");
   assert.doesNotMatch(panel.innerHTML, /NaN|Infinity/);
   assert.doesNotMatch(panel.innerHTML, />-\d/, "no negative durations");
 });
@@ -519,4 +521,29 @@ test("the copy button of a group copies its first run, and the footer says how m
   assert.match(lens.qList.innerHTML, /data-copy-idx="3"/, "the only listed run");
   lens.setFilter("");
   assert.match(lens.qList.innerHTML, /data-copy-idx="1"[^>]*>Copy<\/button><\/div>/, "first run");
+});
+
+test("runs inside a transaction say so; the truncation marker carries into the 'showing' note", async () => {
+  const statements = repeat(POSTS, 3, (i) => ({ values: [i], location: `f${i}.rs:1` })).map(
+    (s, i) => ({
+      ...s,
+      joined_transaction: i === 1,
+    }),
+  );
+  const lens = await boot([{ id: "a", statements, truncated_count: 4 }]);
+  assert.equal(count(lens.panel.innerHTML, />in transaction</g), 1);
+  lens.setFilter("f0.rs");
+  assert.match(lens.qList.innerHTML, /Showing 1 of ≥3 runs/);
+});
+
+test("the tooltip pluralises", async () => {
+  const { panel } = await boot([
+    { id: "a", statements: repeat("select 1", 2, () => ({ values: ["x"] })) },
+  ]);
+  assert.match(panel.innerHTML, /title="Show or hide 2 runs"/);
+  const lens = await boot([
+    { id: "a", statements: repeat(POSTS, 3, (i) => ({ values: [i], location: `f${i}.rs:1` })) },
+  ]);
+  lens.setFilter("f0.rs");
+  assert.match(lens.qList.innerHTML, /title="Show or hide 1 run"/);
 });

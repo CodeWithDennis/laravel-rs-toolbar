@@ -281,7 +281,7 @@
               <code class="q-sql">${esc(q.sql)}</code>
               <div class="q-meta">
                 <span class="badge">${esc(q.connection)} · ${esc(q.driver)}</span>
-                <span class="badge mono">${formatMs(q.elapsed_ms)}</span>
+                <span class="badge mono">${formatMs(elapsed(q))}</span>
                 ${copyBtn(idx)}
               </div>
             </div>
@@ -331,10 +331,11 @@
       const sub = [sameLocation ? esc(q.location) : "", `${esc(q.connection)} · ${esc(q.driver)}`]
         .filter(Boolean)
         .join(" · ");
-      const note = runs.length < stats.count ? `Showing ${runs.length} of ${stats.count} runs` : "";
+      const note =
+        runs.length < stats.count ? `Showing ${runs.length} of ${atLeastCount} runs` : "";
       return `
           <div class="q-group${isN1 ? "" : " dup"}${open ? " open" : ""}">
-            <button type="button" class="q-group-head" data-action="toggle-group" data-group="${esc(id)}" aria-expanded="${open}" aria-label="${esc(label)}" title="Show or hide ${runs.length} runs">
+            <button type="button" class="q-group-head" data-action="toggle-group" data-group="${esc(id)}" aria-expanded="${open}" aria-label="${esc(label)}" title="Show or hide ${runs.length} ${runs.length === 1 ? "run" : "runs"}">
               <span class="q-tile" title="${title}" aria-hidden="true"><b>${atLeastCount}×</b><i>${isN1 ? "N+1" : "Dup"}</i></span>
               <span class="q-group-main">
                 <code class="q-sql">${esc(q.sql)}</code>
