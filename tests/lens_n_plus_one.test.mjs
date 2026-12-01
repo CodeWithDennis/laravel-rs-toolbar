@@ -134,13 +134,16 @@ const nPlusOneRequest = {
 };
 
 const count = (html, re) => (html.match(re) || []).length;
-const n1Rows = (html) => count(html, /class="q-row q-n1"/g);
-const allRows = (html) => count(html, /class="q-row /g);
+// Each N+1 run is a `q-run` inside one `q-group` card; other queries are plain `q-row`s.
+const n1Rows = (html) => count(html, /class="q-run"/g);
+const n1Groups = (html) => count(html, /class="q-group"/g);
+const allRows = (html) => count(html, /class="q-row |class="q-run"/g);
 
 test("flags SQL repeated >= 3 times as N+1, but not pairs", async () => {
   const { panel } = await boot([nPlusOneRequest]);
   assert.equal(allRows(panel.innerHTML), 6);
   assert.equal(n1Rows(panel.innerHTML), 3);
+  assert.equal(n1Groups(panel.innerHTML), 1);
   assert.match(panel.innerHTML, />N\+1 ×3</);
   assert.match(panel.innerHTML, /title="This query ran 3 times, 4\.50ms in total"/);
   assert.match(panel.innerHTML, /data-action="toggle-n1" aria-pressed="false">3 N\+1 queries</);

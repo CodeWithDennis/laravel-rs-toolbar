@@ -222,36 +222,82 @@
     const visible = filtered.slice(0, MAX_RENDERED_QUERIES);
     const hiddenCount = filtered.length - visible.length;
 
-    const rows = visible
-      .map(({ q, idx, dup, n1 }) => {
-        const bindings =
-          Array.isArray(q.bindings) && q.bindings.length
-            ? `<div class="bindings">${q.bindings
-                .map((b, i) => {
-                  const display =
-                    b?.value !== null && b?.value !== undefined
-                      ? esc(b.value)
-                      : `&lt;${esc(b?.type_name || "opaque")}&gt;`;
-                  return `<span class="binding">#${i + 1}: ${display}</span>`;
-                })
-                .join("")}</div>`
-            : "";
-        return `
-          <div class="q-row ${n1 ? "q-n1" : dup ? "q-dup" : ""}">
+    const bindingsHtml = (q) =>
+      Array.isArray(q.bindings) && q.bindings.length
+        ? `<div class="bindings">${q.bindings
+            .map((b, i) => {
+              const display =
+                b?.value !== null && b?.value !== undefined
+                  ? esc(b.value)
+                  : `&lt;${esc(b?.type_name || "opaque")}&gt;`;
+              return `<span class="binding">#${i + 1}: ${display}</span>`;
+            })
+            .join("")}</div>`
+        : "";
+    const dupBadge = (dup) => (dup ? '<span class="badge warn">Duplicate</span>' : "");
+    const copyBtn = (idx) =>
+      `<button type="button" class="copy-btn" data-copy-idx="${idx}" title="Copy SQL">Copy</button>`;
+
+    const renderRow = ({ q, idx, dup }) => `
+          <div class="q-row ${dup ? "q-dup" : ""}">
             <div class="q-top">
               <span class="q-idx">${idx + 1}</span>
               <code class="q-sql">${esc(q.sql)}</code>
               <div class="q-meta">
-                ${dup ? '<span class="badge warn">Duplicate</span>' : ""}
-                ${n1 ? `<span class="badge err" title="This query ran ${atLeast ? "at least " : ""}${n1.count} times, ${formatMs(n1.ms)} in total">N+1 ×${atLeast}${n1.count}</span>` : ""}
+                ${dupBadge(dup)}
                 <span class="badge">${esc(q.connection)} · ${esc(q.driver)}</span>
                 <span class="badge mono">${formatMs(q.elapsed_ms)}</span>
-                <button type="button" class="copy-btn" data-copy-idx="${idx}" title="Copy SQL">Copy</button>
+                ${copyBtn(idx)}
               </div>
             </div>
-            ${bindings}
+            ${bindingsHtml(q)}
             <div class="q-loc mono">${esc(q.location)}${q.joined_transaction ? " · in transaction" : ""}</div>
           </div>`;
+
+    // One card per N+1 group: the SQL once, then each run underneath.
+    const renderGroup = (runs) => {
+      const { q, n1 } = runs[0];
+      const sameLocation = runs.every((r) => r.q.location === q.location);
+      const title = `This query ran ${atLeast ? "at least " : ""}${n1.count} times, ${formatMs(n1.ms)} in total`;
+      return `
+          <div class="q-group">
+            <div class="q-top">
+              <code class="q-sql">${esc(q.sql)}</code>
+              <div class="q-meta">
+                <span class="badge err" title="${title}">N+1 ×${atLeast}${n1.count}</span>
+                <span class="badge">${esc(q.connection)} · ${esc(q.driver)}</span>
+                <span class="badge mono">${formatMs(n1.ms)} total</span>
+              </div>
+            </div>
+            ${sameLocation ? `<div class="q-loc mono">${esc(q.location)}</div>` : ""}
+            <div class="q-runs">${runs
+              .map(
+                (run) => `
+              <div class="q-run">
+                <span class="q-idx">${run.idx + 1}</span>
+                ${bindingsHtml(run.q)}
+                <div class="q-meta">
+                  ${dupBadge(run.dup)}
+                  ${sameLocation ? "" : `<span class="q-loc mono">${esc(run.q.location)}</span>`}
+                  <span class="badge mono">${formatMs(run.q.elapsed_ms)}</span>
+                  ${copyBtn(run.idx)}
+                </div>
+              </div>`,
+              )
+              .join("")}</div>
+          </div>`;
+    };
+
+    // Runs of an N+1 group collect under the group's first appearance in the list.
+    const groups = new Map();
+    for (const item of visible) {
+      if (item.n1) groups.set(item.q.sql, [...(groups.get(item.q.sql) || []), item]);
+    }
+    const rows = visible
+      .map((item) => {
+        if (!item.n1) return renderRow(item);
+        const runs = groups.get(item.q.sql);
+        return runs[0] === item ? renderGroup(runs) : "";
       })
       .join("");
 
@@ -507,7 +553,12 @@
     .q-list { display: flex; flex-direction: column; gap: 6px; }
     .q-row { border: 1px solid var(--lens-border); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); }
     .q-row.q-dup { border-color: var(--lens-warn-fg); }
-    .q-row.q-n1 { border-color: var(--lens-err-fg); }
+    .q-group { border: 1px solid var(--lens-err-fg); border-left-width: 3px; border-radius: 8px; padding: 8px 10px; background: var(--lens-err-bg); }
+    .q-runs { display: flex; flex-direction: column; margin-top: 6px; border-top: 1px solid var(--lens-border); }
+    .q-run { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--lens-border); }
+    .q-run:last-child { border-bottom: 0; padding-bottom: 0; }
+    .q-run .bindings { flex: 1; margin-top: 0; padding-left: 0; }
+    .q-run .q-meta { margin-left: auto; }
     .q-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; }
     .q-idx { color: var(--lens-fg-muted); font-size: 11px; min-width: 18px; }
     .q-sql { flex: 1; min-width: 180px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; color: var(--lens-fg); white-space: pre-wrap; word-break: break-word; }
