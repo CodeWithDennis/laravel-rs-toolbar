@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 
 use laravel_rust_lens::{
     Badge, BadgeTone, BootContext, CapturedBinding, CapturedQuery, CollectContext, Collector,
-    LensMessage, LensServiceProvider, LensStore, MessageLevel, RegisterContext, RequestScope,
-    RouteCollector, TimelineSpan,
+    LensLogLayer, LensMessage, LensServiceProvider, LensStore, MessageLevel, MessagesCollector,
+    RegisterContext, RequestScope, RouteCollector, TimelineSpan,
 };
 
 const TEST_APP_KEY: &str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -711,12 +711,22 @@ fn custom_collector_and_fixtures_can_be_unit_tested_without_http_app() {
     scope.record_entry("hook", json!("unit"));
 
     let mut snapshot = scope.into_snapshot();
-    snapshot.messages.push(LensMessage::new(
-        MessageLevel::Info,
-        "fixture",
-        1_700_000_000,
-        Duration::from_millis(5),
-    ));
+    snapshot.messages.push(
+        LensMessage::new(
+            MessageLevel::Info,
+            "fixture",
+            1_700_000_000,
+            Duration::from_millis(5),
+        )
+        .with_target("app::fixture")
+        .with_location("tests/lens.rs:1")
+        .with_fields([("id".to_owned(), "42".to_owned())].into_iter().collect())
+        .with_context(
+            [("tenant".to_owned(), "acme".to_owned())]
+                .into_iter()
+                .collect(),
+        ),
+    );
     snapshot.spans.push(TimelineSpan::new(
         "render",
         Duration::from_millis(1),
@@ -769,4 +779,53 @@ async fn propagates_scope_into_spawned_tasks_and_allows_reentrant_record() {
         vec!["reentrant-from-serialize", "from-spawned-task"]
     );
     assert_eq!(snapshot.raw_entries("reentrant"), &[json!("ok")]);
+}
+
+#[laravel::test]
+async fn supports_custom_subscriber_layer_and_messages_collector_builders() {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::Registry;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    // Exercise MessagesCollector builder API & LENS_CAPTURE_LOGS=false cleanly.
+    let app = app_with(
+        &[("LENS_ENABLED", "true"), ("LENS_CAPTURE_LOGS", "false")],
+        LensServiceProvider::new().with_collector(
+            MessagesCollector::new()
+                .without_tracing()
+                .with_log_filter("debug")
+                .with_ignored_targets(["noisy_crate"])
+                .without_default_ignored_targets(),
+        ),
+    );
+
+    let store = app.resolve::<LensStore>().await;
+    let subscriber = Registry::default().with(store.log_layer());
+
+    let res = async { app.get("/page").await }
+        .with_subscriber(subscriber)
+        .await;
+    res.assert_ok();
+
+    // Standalone LensLogLayer::new() captures into any active RequestScope
+    let scope = RequestScope::new_for_test();
+    let standalone = Registry::default().with(LensLogLayer::new());
+    scope
+        .run(async {
+            tracing::info!(target: "app::demo", count = 5, "standalone captured");
+            laravel_rust_lens::debug("manual debug");
+        })
+        .with_subscriber(standalone)
+        .await;
+
+    let snap = scope.into_snapshot();
+    assert_eq!(snap.messages.len(), 2);
+    assert_eq!(snap.messages[0].message, "standalone captured");
+    assert_eq!(snap.messages[0].target.as_deref(), Some("app::demo"));
+    assert_eq!(
+        snap.messages[0].fields.get("count").map(String::as_str),
+        Some("5")
+    );
+    assert_eq!(snap.messages[1].level, MessageLevel::Debug);
+    assert_eq!(snap.messages[1].message, "manual debug");
 }

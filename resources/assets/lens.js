@@ -37,6 +37,7 @@
   };
 
   const MAX_RENDERED_QUERIES = 500;
+  const MAX_RENDERED_MESSAGES = 500;
   const MAX_CLIENT_SUMMARIES = 200;
 
   const state = {
@@ -51,6 +52,7 @@
     pinned: false,
     dark: null,
     queryFilter: "",
+    messageFilter: "",
     duplicatesOnly: false,
     clearSeq: 0,
     listError: null,
@@ -111,6 +113,13 @@
     if (tone === "danger") return "err";
     if (tone === "warning") return "warn";
     if (tone === "info") return "info";
+    return "";
+  }
+
+  function messageTone(level) {
+    if (level === "error") return "err";
+    if (level === "warn") return "warn";
+    if (level === "info") return "info";
     return "";
   }
 
@@ -308,28 +317,135 @@
       </div>`;
   }
 
+  function messageEntries(obj) {
+    return obj && typeof obj === "object" && !Array.isArray(obj) ? Object.entries(obj) : [];
+  }
+
+  function matchesMessageFilter(m, needle) {
+    if (!needle) return true;
+    const fields = messageEntries(m?.fields);
+    const context = messageEntries(m?.context);
+    return (
+      String(m?.message ?? "")
+        .toLowerCase()
+        .includes(needle) ||
+      String(m?.level ?? "")
+        .toLowerCase()
+        .includes(needle) ||
+      String(m?.target ?? "")
+        .toLowerCase()
+        .includes(needle) ||
+      String(m?.location ?? "")
+        .toLowerCase()
+        .includes(needle) ||
+      fields.some(
+        ([k, v]) =>
+          k.toLowerCase().includes(needle) ||
+          String(v ?? "")
+            .toLowerCase()
+            .includes(needle),
+      ) ||
+      context.some(
+        ([k, v]) =>
+          k.toLowerCase().includes(needle) ||
+          String(v ?? "")
+            .toLowerCase()
+            .includes(needle),
+      )
+    );
+  }
+
+  function renderMessageRows(data) {
+    const messages = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : [];
+    const needle = state.messageFilter.trim().toLowerCase();
+    const filtered = messages.filter((m) => matchesMessageFilter(m, needle));
+
+    if (!filtered.length) {
+      return '<div class="empty">No messages match the current filter.</div>';
+    }
+
+    const visible = filtered.slice(0, MAX_RENDERED_MESSAGES);
+    const hiddenCount = filtered.length - visible.length;
+
+    const rows = visible
+      .map((m) => {
+        const level = m?.level || "info";
+        const tone = messageTone(level);
+        const rowTone = level === "error" ? "msg-row-err" : level === "warn" ? "msg-row-warn" : "";
+        const text = String(m?.message ?? "");
+        const fieldEntries = messageEntries(m?.fields);
+        const contextEntries = messageEntries(m?.context);
+        const chipsHtml =
+          fieldEntries.length || contextEntries.length
+            ? `<div class="msg-fields">${fieldEntries
+                .map(
+                  ([k, v]) =>
+                    `<span class="msg-field"><span class="msg-field-key">${esc(k)}=</span>${esc(v)}</span>`,
+                )
+                .join("")}${contextEntries
+                .map(
+                  ([k, v]) =>
+                    `<span class="msg-field msg-ctx" title="Laravel Context"><span class="msg-field-key">ctx.${esc(k)}=</span>${esc(v)}</span>`,
+                )
+                .join("")}</div>`
+            : "";
+        const metaParts = [];
+        if (m?.target) metaParts.push(`<span class="badge mono">${esc(m.target)}</span>`);
+        if (typeof m?.offset_ms === "number") {
+          metaParts.push(`<span class="badge mono">+${formatMs(m.offset_ms)}</span>`);
+        }
+        const locHtml = m?.location ? `<div class="msg-loc mono">${esc(m.location)}</div>` : "";
+        return `
+          <div class="q-row ${rowTone}">
+            <div class="q-top">
+              <span class="badge ${tone}">${esc(level)}</span>
+              ${text ? `<span class="msg-text">${esc(text)}</span>` : '<span class="msg-text msg-empty-text"></span>'}
+              ${metaParts.length ? `<div class="q-meta">${metaParts.join("")}</div>` : ""}
+            </div>
+            ${chipsHtml}
+            ${locHtml}
+          </div>`;
+      })
+      .join("");
+
+    const footer =
+      hiddenCount > 0
+        ? `<div class="empty">Showing first ${MAX_RENDERED_MESSAGES} of ${filtered.length} matching messages.</div>`
+        : "";
+    return rows + footer;
+  }
+
   function renderMessages(data) {
     const messages = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : [];
     const truncated = Number(data?.truncated_count) || 0;
     if (!messages.length) {
-      return '<div class="empty">No messages logged. Call <code>laravel_rust_lens::info("...")</code> in a handler.</div>';
+      return '<div class="empty">No messages logged. Emit <code>tracing::info!("...")</code> or call <code>laravel_rust_lens::info("...")</code> in a handler.</div>';
     }
-    return `${
-      truncated > 0
-        ? `<div class="q-summary"><span class="badge warn">${esc(truncated)} truncated</span></div>`
-        : ""
-    }<div class="q-list">${messages
-      .map(
-        (m) => `
-          <div class="q-row">
-            <div class="q-top">
-              <span class="badge ${m?.level === "error" ? "err" : m?.level === "warn" ? "warn" : "info"}">${esc(m?.level)}</span>
-              <span class="msg-text">${esc(m?.message)}</span>
-              ${typeof m?.offset_ms === "number" ? `<span class="badge mono">+${formatMs(m.offset_ms)}</span>` : ""}
-            </div>
-          </div>`,
-      )
-      .join("")}</div>`;
+    const errCount = messages.filter((m) => m?.level === "error").length;
+    const warnCount = messages.filter((m) => m?.level === "warn").length;
+    return `
+      <div class="q-summary">
+        <div class="q-summary-left">
+          <span><strong>${esc(messages.length)}</strong> ${messages.length === 1 ? "message" : "messages"}</span>
+          ${
+            errCount > 0
+              ? `<span class="sep">·</span><span class="badge err">${esc(errCount)} ${errCount === 1 ? "error" : "errors"}</span>`
+              : ""
+          }
+          ${
+            warnCount > 0
+              ? `<span class="sep">·</span><span class="badge warn">${esc(warnCount)} ${warnCount === 1 ? "warning" : "warnings"}</span>`
+              : ""
+          }
+          ${
+            truncated > 0
+              ? `<span class="sep">·</span><span class="badge warn">${esc(truncated)} truncated</span>`
+              : ""
+          }
+        </div>
+        <input class="filter-input" data-action="filter-messages" type="search" placeholder="Filter messages, target, or fields…" value="${esc(state.messageFilter)}" aria-label="Filter messages" />
+      </div>
+      <div class="q-list" id="msg-list">${renderMessageRows(data)}</div>`;
   }
 
   function renderTimeline(data) {
@@ -498,6 +614,15 @@
     .tl-fill.span { background: var(--lens-span-fg); }
     .tl-val { text-align: right; color: var(--lens-fg); }
     .msg-text { flex: 1; color: var(--lens-fg); overflow-wrap: anywhere; }
+    .msg-empty-text { min-width: 0; }
+    .msg-row-err { border-color: var(--lens-err-fg); }
+    .msg-row-warn { border-color: var(--lens-warn-fg); }
+    .msg-fields { margin-top: 5px; display: flex; flex-wrap: wrap; gap: 4px; }
+    .msg-field { font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--lens-bg-muted); color: var(--lens-fg); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; overflow-wrap: anywhere; }
+    .msg-field-key { color: var(--lens-fg-muted); }
+    .msg-ctx { background: var(--lens-info-bg); color: var(--lens-info-fg); }
+    .msg-ctx .msg-field-key { color: var(--lens-info-fg); opacity: 0.78; }
+    .msg-loc { margin-top: 4px; font-size: 11px; color: var(--lens-fg-muted); overflow-wrap: anywhere; }
     .json-pre { margin: 0; white-space: pre-wrap; word-break: break-word; color: var(--lens-fg); }
     @media (max-width: 960px) { .pill { display: none; } }
     @media (max-width: 720px) { .split { grid-template-columns: 1fr; } .select { max-width: 150px; } }
@@ -1008,13 +1133,22 @@
   });
 
   shadow.addEventListener("input", (e) => {
-    if (e.target.getAttribute("data-action") === "filter-queries") {
+    const action = e.target.getAttribute("data-action");
+    if (action === "filter-queries") {
       state.queryFilter = e.target.value;
       const list = el.panel.querySelector("#q-list");
       const detail = selectedDetail();
       const queries = detail?.collectors?.find((c) => c.id === "queries");
       if (list && queries) {
         list.innerHTML = renderQueryRows(queries.data);
+      }
+    } else if (action === "filter-messages") {
+      state.messageFilter = e.target.value;
+      const list = el.panel.querySelector("#msg-list");
+      const detail = selectedDetail();
+      const messages = detail?.collectors?.find((c) => c.id === "messages");
+      if (list && messages) {
+        list.innerHTML = renderMessageRows(messages.data);
       }
     }
   });

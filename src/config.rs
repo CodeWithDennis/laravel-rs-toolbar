@@ -19,6 +19,12 @@ pub struct LensConfig {
     pub max_inspect_bytes: usize,
     /// Whether requests in the `api` middleware group are also profiled.
     pub collect_api: bool,
+    /// Whether `tracing` events emitted via `laravel-rust`'s logging pipeline are captured
+    /// automatically into the Messages tab (`LENS_CAPTURE_LOGS`, default `true`).
+    pub capture_logs: bool,
+    /// Optional `tracing` level or filter override for captured logs (`LENS_LOG_LEVEL`).
+    /// When `None`, Lens inherits the application's `logging.level` (`RUST_LOG` / `LOG_LEVEL`).
+    pub log_level: Option<String>,
     /// Additional normalized path prefixes excluded from profiling (`LENS_SKIP_PATHS`).
     pub skip_paths: Vec<String>,
     /// Additional lowercase header names to redact (`LENS_REDACT_HEADERS`).
@@ -44,6 +50,11 @@ impl LensConfig {
             .get("LENS_MAX_INSPECT_BYTES")
             .unwrap_or(DEFAULT_MAX_INSPECT_BYTES);
         let collect_api = env.get("LENS_COLLECT_API").unwrap_or(true);
+        let capture_logs = env.get("LENS_CAPTURE_LOGS").unwrap_or(true);
+        let log_level = env
+            .get::<String>("LENS_LOG_LEVEL")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
         let skip_paths = parse_csv(env, "LENS_SKIP_PATHS")
             .into_iter()
             .filter_map(|p| normalize_path(&p))
@@ -68,6 +79,8 @@ impl LensConfig {
             max_entries_per_request,
             max_inspect_bytes,
             collect_api,
+            capture_logs,
+            log_level,
             skip_paths,
             redacted_headers,
             route_prefix,
@@ -164,5 +177,28 @@ mod tests {
         assert_eq!(normalize_route_prefix(r#"/bad"prefix"#), "/_lens");
         assert_eq!(normalize_route_prefix("/{id}/bar"), "/_lens");
         assert_eq!(normalize_path("metrics/").as_deref(), Some("/metrics"));
+    }
+
+    #[test]
+    fn reads_log_capture_settings_from_env() {
+        let default_cfg = LensConfig::from_env(&Env::default());
+        assert!(default_cfg.capture_logs);
+        assert_eq!(default_cfg.log_level, None);
+
+        let mut env = Env::default();
+        env.set(vec![
+            ("LENS_CAPTURE_LOGS".to_owned(), "false".to_owned()),
+            (
+                "LENS_LOG_LEVEL".to_owned(),
+                "  debug,app=trace  ".to_owned(),
+            ),
+        ]);
+        let custom_cfg = LensConfig::from_env(&env);
+        assert!(!custom_cfg.capture_logs);
+        assert_eq!(custom_cfg.log_level.as_deref(), Some("debug,app=trace"));
+
+        let mut blank_env = Env::default();
+        blank_env.set(vec![("LENS_LOG_LEVEL".to_owned(), "   ".to_owned())]);
+        assert_eq!(LensConfig::from_env(&blank_env).log_level, None);
     }
 }

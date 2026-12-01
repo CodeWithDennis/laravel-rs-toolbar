@@ -26,8 +26,15 @@
 //!
 //! # Recording telemetry
 //!
-//! Use [`info`], [`warn`], [`error`], [`measure`], [`record`], and [`record_typed`] from any
-//! handler or service. Outside a profiled request they are zero-overhead no-ops.
+//! Standard `tracing` logs (`tracing::info!`, `tracing::warn!`, `tracing::error!`,
+//! `tracing::debug!`, plus `log`-bridged records and reported framework errors) emitted during a
+//! request are captured automatically into the Messages tab via `laravel-rust`'s
+//! `Registrar::logging()` pipeline.
+//!
+//! For toolbar-only messages (that do not write to stdout or log files), timing spans, or custom
+//! collector data, use [`debug`], [`info`], [`warn`], [`error`], [`measure`], [`record`], and
+//! [`record_typed`] from any handler or service. Outside a profiled request they are
+//! zero-overhead no-ops.
 //!
 //! When spawning background tasks during a request (`tokio::spawn`, `laravel::task::spawn`),
 //! wrap the spawned future with [`in_current_request`] so telemetry and queries recorded inside
@@ -41,6 +48,7 @@
 
 mod collector;
 mod config;
+mod logging;
 mod middleware;
 mod routes;
 mod store;
@@ -64,6 +72,7 @@ pub use crate::collector::{
     TimelineCollector,
 };
 pub use crate::config::LensConfig;
+pub use crate::logging::LensLogLayer;
 pub use crate::store::{
     Authorizer, CapturedBinding, CapturedQuery, CollectorBadgeSummary, LensMessage, LensStore,
     MessageLevel, RequestProfile, RequestScope, RequestSummary, RequestSummaryItem, TimelineSpan,
@@ -283,7 +292,16 @@ pub fn in_current_request<F: Future>(future: F) -> impl Future<Output = F::Outpu
     }
 }
 
-/// Logs an info message to the current request's Messages tab.
+/// Logs a debug message to the current request's Messages tab without writing to log channels.
+///
+/// Safe to call from sync or async code; does nothing outside a profiled request.
+pub fn debug(message: impl Into<String>) {
+    if let Some(scope) = active_scope(None) {
+        scope.record_message(MessageLevel::Debug, message);
+    }
+}
+
+/// Logs an info message to the current request's Messages tab without writing to log channels.
 ///
 /// Safe to call from sync or async code; does nothing outside a profiled request.
 pub fn info(message: impl Into<String>) {
@@ -292,7 +310,7 @@ pub fn info(message: impl Into<String>) {
     }
 }
 
-/// Logs a warning message to the current request's Messages tab.
+/// Logs a warning message to the current request's Messages tab without writing to log channels.
 ///
 /// Safe to call from sync or async code; does nothing outside a profiled request.
 pub fn warn(message: impl Into<String>) {
@@ -301,7 +319,7 @@ pub fn warn(message: impl Into<String>) {
     }
 }
 
-/// Logs an error message to the current request's Messages tab.
+/// Logs an error message to the current request's Messages tab without writing to log channels.
 ///
 /// Safe to call from sync or async code; does nothing outside a profiled request.
 pub fn error(message: impl Into<String>) {
