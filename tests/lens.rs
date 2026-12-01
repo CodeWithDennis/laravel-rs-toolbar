@@ -270,6 +270,62 @@ async fn with_lens_logging<F: std::future::IntoFuture>(app: &Application, future
     future.into_future().with_subscriber(subscriber).await
 }
 
+fn assert_page_timeline_events(timeline: &Value) {
+    assert_eq!(timeline["badge"]["count"], 1);
+    assert_eq!(timeline["data"]["spans"][0]["label"], "load_number");
+    assert!(timeline["data"]["total_ms"].as_f64().is_some());
+    assert!(timeline["data"]["app_ms"].as_f64().is_some());
+    assert!(timeline["data"]["sql_ms"].as_f64().is_some());
+    assert!(timeline["data"]["sql_wall_ms"].as_f64().is_some());
+    assert_eq!(timeline["data"]["truncated_count"], 0);
+    assert_eq!(timeline["data"]["truncated_queries"], 0);
+    assert_eq!(timeline["data"]["truncated_messages"], 0);
+    let tl_events = timeline["data"]["events"].as_array().unwrap();
+    assert_eq!(tl_events[0]["kind"], "span");
+    assert_eq!(tl_events[0]["span_index"], 0);
+    assert_eq!(tl_events[0]["label"], "load_number");
+    assert_eq!(tl_events[0]["order"], 1);
+    assert_eq!(tl_events[0]["depth"], 0);
+    assert!(tl_events[0]["start_ms"].as_f64().is_some());
+    assert!(tl_events[0]["duration_ms"].as_f64().is_some());
+    assert!(tl_events[0]["end_ms"].as_f64().is_some());
+    #[cfg(feature = "database")]
+    {
+        assert_eq!(timeline["data"]["query_count"], 2);
+        let tl_queries: Vec<&Value> = tl_events
+            .iter()
+            .filter(|ev| ev["kind"] == "query")
+            .collect();
+        assert_eq!(tl_queries.len(), 2);
+        assert_eq!(tl_queries[0]["query_index"], 0);
+        assert_eq!(tl_queries[0]["op"], "SELECT");
+        assert!(tl_queries[0]["sql"].as_str().is_some());
+        assert!(tl_queries[0]["connection"].as_str().is_some());
+        assert!(tl_queries[0]["driver"].as_str().is_some());
+        assert!(tl_queries[0]["bindings_count"].as_u64().is_some());
+        assert!(tl_queries[0]["location"].is_string() || tl_queries[0]["location"].is_null());
+        assert_eq!(tl_queries[0]["duplicate"], true);
+        assert_eq!(tl_queries[0]["repeat_count"], 2);
+        assert_eq!(tl_queries[0]["parallel"], false);
+        assert_eq!(tl_queries[0]["joined_transaction"], false);
+        assert_eq!(tl_queries[0]["read"], true);
+        assert_eq!(tl_queries[0]["depth"], 1);
+    }
+    let tl_msgs: Vec<&Value> = tl_events
+        .iter()
+        .filter(|ev| ev["kind"] == "message")
+        .collect();
+    assert_eq!(tl_msgs.len(), 2);
+    assert_eq!(tl_msgs[0]["message_index"], 0);
+    assert_eq!(tl_msgs[0]["level"], "info");
+    assert_eq!(tl_msgs[0]["label"], "hello info");
+    assert_eq!(tl_msgs[0]["depth"], 0);
+    assert_eq!(tl_msgs[0]["duration_ms"], 0.0);
+    assert_eq!(tl_msgs[1]["message_index"], 1);
+    assert_eq!(tl_msgs[1]["level"], "warn");
+    assert_eq!(tl_msgs[1]["label"], "hello warn");
+}
+
 fn find_collector<'a>(detail: &'a Value, id: &str) -> &'a Value {
     detail["collectors"]
         .as_array()
@@ -415,8 +471,7 @@ fn assert_page_detail(detail: &Value) {
     assert_eq!(messages["badge"]["tone"], "warning");
 
     let timeline = find_collector(detail, "timeline");
-    assert_eq!(timeline["badge"]["count"], 1);
-    assert_eq!(timeline["data"]["spans"][0]["label"], "load_number");
+    assert_page_timeline_events(timeline);
 
     let cache = find_collector(detail, "cache");
     assert_eq!(cache["badge"]["count"], 1);
@@ -690,6 +745,11 @@ async fn enforces_eviction_truncation_per_category_skip_segments_and_cancellatio
     let messages = find_collector(&many_detail, "messages");
     assert_eq!(messages["data"]["items"].as_array().unwrap().len(), 2);
     assert_eq!(messages["data"]["truncated_count"], 3);
+
+    let timeline = find_collector(&many_detail, "timeline");
+    assert_eq!(timeline["data"]["truncated_count"], 0);
+    assert_eq!(timeline["data"]["truncated_messages"], 3);
+    assert_eq!(timeline["data"]["truncated_queries"], 0);
 
     #[cfg(feature = "database")]
     {
