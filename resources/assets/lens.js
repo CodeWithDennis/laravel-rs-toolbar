@@ -234,13 +234,13 @@
                 .join("")}</div>`
             : "";
         return `
-          <div class="q-row ${dup || n1 ? "q-dup" : ""}">
+          <div class="q-row ${n1 ? "q-n1" : dup ? "q-dup" : ""}">
             <div class="q-top">
               <span class="q-idx">${idx + 1}</span>
               <code class="q-sql">${esc(q.sql)}</code>
               <div class="q-meta">
                 ${dup ? '<span class="badge warn">Duplicate</span>' : ""}
-                ${n1 ? `<span class="badge warn" title="This query ran ${n1.count} times, ${formatMs(n1.ms)} in total">N+1 ×${n1.count}</span>` : ""}
+                ${n1 ? `<span class="badge err" title="This query ran ${n1.count} times, ${formatMs(n1.ms)} in total">N+1 ×${n1.count}</span>` : ""}
                 <span class="badge">${esc(q.connection)} · ${esc(q.driver)}</span>
                 <span class="badge mono">${formatMs(q.elapsed_ms)}</span>
                 <button type="button" class="copy-btn" data-copy-idx="${idx}" title="Copy SQL">Copy</button>
@@ -285,7 +285,7 @@
           }
           ${
             nPlusOneCount > 0
-              ? `<span class="sep">·</span><button type="button" class="badge-btn ${state.nPlusOneOnly ? "active" : ""}" data-action="toggle-n1" aria-pressed="${state.nPlusOneOnly}">${esc(nPlusOneCount)} N+1 ${nPlusOneCount === 1 ? "query" : "queries"}</button>`
+              ? `<span class="sep">·</span><button type="button" class="badge-btn err ${state.nPlusOneOnly ? "active" : ""}" data-action="toggle-n1" aria-pressed="${state.nPlusOneOnly}">${esc(nPlusOneCount)} N+1 ${nPlusOneCount === 1 ? "query" : "queries"}</button>`
               : ""
           }
           ${
@@ -498,10 +498,13 @@
     .filter-input:focus-visible { outline: 2px solid var(--lens-accent); outline-offset: -1px; }
     .badge-btn { appearance: none; border: 1px solid transparent; border-radius: 5px; padding: 1px 6px; font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; background: var(--lens-warn-bg); color: var(--lens-warn-fg); }
     .badge-btn.active { border-color: var(--lens-warn-fg); }
+    .badge-btn.err { background: var(--lens-err-bg); color: var(--lens-err-fg); }
+    .badge-btn.err.active { border-color: var(--lens-err-fg); }
     .sep { opacity: 0.5; }
     .q-list { display: flex; flex-direction: column; gap: 6px; }
     .q-row { border: 1px solid var(--lens-border); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); }
     .q-row.q-dup { border-color: var(--lens-warn-fg); }
+    .q-row.q-n1 { border-color: var(--lens-err-fg); }
     .q-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; }
     .q-idx { color: var(--lens-fg-muted); font-size: 11px; min-width: 18px; }
     .q-sql { flex: 1; min-width: 180px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; color: var(--lens-fg); white-space: pre-wrap; word-break: break-word; }
