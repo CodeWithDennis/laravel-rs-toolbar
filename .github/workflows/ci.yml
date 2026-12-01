@@ -54,13 +54,15 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: 22
 
-      - name: JS Syntax, Tests & Biome
+      - name: JS Syntax & Biome
         run: |
           node --check resources/assets/lens.js
-          node --test tests/lens_timeline.test.mjs
-          npx --yes @biomejs/biome@2.6.9 check resources/assets/lens.js tests/lens_timeline.test.mjs
+          npx --yes @biomejs/biome@2.6.9 check resources/assets/lens.js tests/*.mjs
+
+      - name: JS Tests
+        run: node --test tests/*.test.mjs
 
       - name: Package Dry Run
         run: cargo publish --dry-run
