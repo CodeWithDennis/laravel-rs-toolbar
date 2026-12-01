@@ -38,7 +38,10 @@
 
   const MAX_RENDERED_QUERIES = 500;
   const MAX_RENDERED_MESSAGES = 500;
+  const MAX_RENDERED_TIMELINE_EVENTS = 500;
   const MAX_CLIENT_SUMMARIES = 200;
+  const SLOW_QUERY_MS = 50;
+  const N_PLUS_ONE_THRESHOLD = 3;
 
   const state = {
     open: storage.get(STORAGE.open) === "true",
@@ -56,6 +59,10 @@
     duplicatesOnly: false,
     nPlusOneOnly: false,
     expandedGroups: new Set(),
+    ensureQueryIdx: null,
+    timelineFilter: "all",
+    timelineSort: "order",
+    timelineExpandedKey: null,
     clearSeq: 0,
     listError: null,
     lastTabsHtml: "",
@@ -67,6 +74,7 @@
 
   const origFetch = window.fetch.bind(window);
   const xhrUrls = new WeakMap();
+  const copyTimers = new WeakMap();
 
   const host = document.createElement("div");
   host.id = "laravel-rust-lens";
@@ -105,7 +113,7 @@
   };
 
   function formatMs(ms) {
-    if (typeof ms !== "number" || Number.isNaN(ms)) return "0ms";
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "0ms";
     return ms < 1 ? `${Math.round(ms * 1000)}µs` : `${ms.toFixed(2)}ms`;
   }
 
@@ -180,8 +188,6 @@
     return JSON.stringify([String(q.sql ?? ""), bindings.map((b) => String(b.value))]);
   }
 
-  // Identical SQL run at least this many times with varying bindings is flagged as N+1.
-  const N_PLUS_ONE_THRESHOLD = 3;
   // Sparkline bars per group; longer groups are bucketed so the bars still cover every run.
   const SPARK_BARS = 12;
 
@@ -208,6 +214,20 @@
       if (group.count < N_PLUS_ONE_THRESHOLD || identical) groups.delete(sql);
     }
     return groups;
+  }
+
+  function renderBindingsHtml(bindings, extraClass = "") {
+    if (!Array.isArray(bindings) || !bindings.length) return "";
+    const cls = extraClass ? `bindings ${extraClass}` : "bindings";
+    return `<div class="${cls}">${bindings
+      .map((b, i) => {
+        const display =
+          b?.value !== null && b?.value !== undefined
+            ? esc(b.value)
+            : `&lt;${esc(b?.type_name || "opaque")}&gt;`;
+        return `<span class="binding">#${i + 1}: ${display}</span>`;
+      })
+      .join("")}</div>`;
   }
 
   function renderQueryRows(data) {
@@ -265,26 +285,22 @@
         units.push(byGroup.get(item.group));
       }
     }
-    const visible = units.slice(0, MAX_RENDERED_QUERIES);
+    let limit = MAX_RENDERED_QUERIES;
+    if (typeof state.ensureQueryIdx === "number") {
+      const pos = units.findIndex((u) =>
+        (Array.isArray(u) ? u : [u]).some((item) => item.idx === state.ensureQueryIdx),
+      );
+      if (pos >= limit) limit = pos + 1;
+    }
+    const visible = units.slice(0, limit);
     const hiddenCount = units.length - visible.length;
 
-    const bindingsHtml = (q) =>
-      Array.isArray(q.bindings) && q.bindings.length
-        ? `<div class="bindings">${q.bindings
-            .map((b, i) => {
-              const display =
-                b?.value !== null && b?.value !== undefined
-                  ? esc(b.value)
-                  : `&lt;${esc(b?.type_name || "opaque")}&gt;`;
-              return `<span class="binding">#${i + 1}: ${display}</span>`;
-            })
-            .join("")}</div>`
-        : "";
+    const bindingsHtml = (q) => renderBindingsHtml(q.bindings);
     const copyBtn = (idx) =>
       `<button type="button" class="copy-btn" data-copy-idx="${idx}" title="Copy SQL" aria-live="polite">Copy</button>`;
 
-    const renderRow = ({ q, idx }) => `
-          <div class="q-row">
+    const renderRow = ({ q, idx, dup }) => `
+          <div class="q-row${dup ? " q-dup" : ""}" data-q-idx="${idx}" tabindex="-1">
             <div class="q-top">
               <span class="q-idx">${idx + 1}</span>
               <code class="q-sql">${esc(q.sql)}</code>
@@ -299,7 +315,7 @@
           </div>`;
 
     const renderRun = (run, sameLocation, maxMs, isN1) => `
-              <div class="q-run">
+              <div class="q-run" data-q-idx="${run.idx}" tabindex="-1">
                 <span class="q-idx">${run.idx + 1}</span>
                 <div class="q-run-main">
                   ${bindingsHtml(run.q)}
@@ -319,7 +335,7 @@
       const { q, group, stats } = runs[0];
       const isN1 = group.startsWith("n1:");
       const id = `${state.selectedId}:${firstIdx.get(group)}`;
-      const open = state.expandedGroups.has(id);
+      const open = state.expandedGroups.has(id) || runs.some((r) => r.idx === state.ensureQueryIdx);
       const sameLocation = runs.every((r) => r.q.location === q.location);
       const atLeastCount = `${atLeast}${stats.count}`;
       const title = isN1
@@ -367,7 +383,7 @@
 
     const footer =
       hiddenCount > 0
-        ? `<div class="empty">Showing first ${MAX_RENDERED_QUERIES} of ${units.length} results.</div>`
+        ? `<div class="empty">Showing first ${visible.length} of ${units.length} results.</div>`
         : "";
     return rows + footer;
   }
@@ -586,46 +602,826 @@
       <div class="q-list" id="msg-list">${renderMessageRows(data)}</div>`;
   }
 
-  function renderTimeline(data) {
-    const total = Math.max(Number(data?.total_ms) || 0, 0.001);
-    const sqlPct = Math.min(100, ((Number(data?.sql_ms) || 0) / total) * 100);
-    const appPct = Math.max(0, 100 - sqlPct);
-    const truncated = Number(data?.truncated_count) || 0;
-    const baseRows = [
-      ["Total Request", "total", 0, 100, Number(data?.total_ms) || 0],
-      ["Rust / App (share)", "app", 0, appPct, Number(data?.app_ms) || 0],
-      [
-        `SQL (${Number(data?.query_count) || 0} queries)`,
-        "sql",
-        0,
-        sqlPct,
-        Number(data?.sql_ms) || 0,
-      ],
-    ];
-    const spans = Array.isArray(data?.spans) ? data.spans : [];
-    const spanRows = spans.map((s) => {
-      const left = Math.min(100, Math.max(0, ((Number(s?.start_ms) || 0) / total) * 100));
-      const width = Math.max(
-        1.5,
-        Math.min(100 - left, ((Number(s?.duration_ms) || 0) / total) * 100),
+  function clampPct(value) {
+    if (!Number.isFinite(value)) return 0;
+    return Math.max(0, Math.min(100, value));
+  }
+
+  function timelineOpTone(op) {
+    const upper = String(op || "").toUpperCase();
+    if (upper === "INSERT") return "insert";
+    if (upper === "UPDATE") return "update";
+    if (upper === "DELETE") return "delete";
+    if (upper === "TX") return "tx";
+    return "select";
+  }
+
+  function shortLocation(loc) {
+    if (!loc) return "";
+    const normalized = String(loc).replace(/\\/g, "/");
+    const idx = normalized.lastIndexOf("/");
+    return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+  }
+
+  function truncateStr(value, max) {
+    const text = String(value ?? "");
+    return text.length > max ? `${text.slice(0, Math.max(1, max - 1))}…` : text;
+  }
+
+  function summarizeSqlFallback(rawSql) {
+    const stripped = String(rawSql || "")
+      .replace(/^\s*(?:\/\*[\s\S]*?\*\/\s*|--[^\n]*(?:\n|$)\s*|#[^\n]*(?:\n|$)\s*)+/g, "")
+      .trim();
+    if (!stripped) return { op: "SQL", label: "SQL query" };
+    const clean = stripped.replace(/^\(+/, "").trim();
+    const first = (clean.split(/[\s;(]+/)[0] || "SQL").toUpperCase();
+    if (first === "SELECT") {
+      const m = clean.match(/\bfrom\s+(?:only\s+)?([`"[\w.]+)/i);
+      const tbl = m ? m[1].replace(/[`"[\]]/g, "") : "";
+      return { op: "SELECT", label: tbl ? `SELECT ${tbl}` : truncateStr(stripped, 56) };
+    }
+    if (first === "INSERT" || first === "REPLACE") {
+      const m = clean.match(/\binto\s+([`"[\w.]+)/i);
+      const tbl = m ? m[1].replace(/[`"[\]]/g, "") : "";
+      return { op: "INSERT", label: tbl ? `${first} ${tbl}` : truncateStr(stripped, 56) };
+    }
+    if (first === "UPDATE") {
+      const m = clean.match(
+        /^update\s+(?:(?:low_priority|quick|ignore|only)\s+|or\s+\w+\s+)*([`"[\w.]+)/i,
       );
-      return [s?.label || "span", "span", left, width, Number(s?.duration_ms) || 0];
+      const tbl = m ? m[1].replace(/[`"[\]]/g, "") : "";
+      return { op: "UPDATE", label: tbl ? `UPDATE ${tbl}` : truncateStr(stripped, 56) };
+    }
+    if (first === "DELETE") {
+      const m = clean.match(/\bfrom\s+(?:only\s+)?([`"[\w.]+)/i);
+      const tbl = m ? m[1].replace(/[`"[\]]/g, "") : "";
+      return { op: "DELETE", label: tbl ? `DELETE ${tbl}` : truncateStr(stripped, 56) };
+    }
+    if (["BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"].includes(first)) {
+      return { op: "TX", label: first };
+    }
+    if (first === "PRAGMA" || first === "EXPLAIN") {
+      return { op: first, label: truncateStr(stripped, 56) };
+    }
+    if (["CREATE", "ALTER", "DROP"].includes(first)) {
+      return { op: "DDL", label: truncateStr(stripped, 56) };
+    }
+    return { op: "SQL", label: truncateStr(stripped, 56) };
+  }
+
+  function getMessageItems(detail) {
+    const msgsCol = detail?.collectors?.find((c) => c.id === "messages");
+    if (Array.isArray(msgsCol?.data)) return msgsCol.data;
+    if (Array.isArray(msgsCol?.data?.items)) return msgsCol.data.items;
+    return [];
+  }
+
+  function resolveTimelineQuery(ev, detail) {
+    const queriesCol = detail?.collectors?.find((c) => c.id === "queries");
+    const stmt =
+      Number.isInteger(ev?.query_index) && ev.query_index >= 0
+        ? queriesCol?.data?.statements?.[ev.query_index] || null
+        : null;
+    return {
+      sql: stmt?.sql ?? ev?.sql ?? ev?.label ?? "",
+      bindings: Array.isArray(stmt?.bindings) ? stmt.bindings : null,
+      bindingsCount: Array.isArray(stmt?.bindings)
+        ? stmt.bindings.length
+        : Number(ev?.bindings_count) || 0,
+      connection: stmt?.connection ?? ev?.connection ?? "",
+      driver: stmt?.driver ?? ev?.driver ?? "",
+      location: stmt?.location ?? ev?.location ?? "",
+      joinedTransaction: Boolean(stmt?.joined_transaction ?? ev?.joined_transaction),
+      read: Boolean(stmt?.read ?? ev?.read),
+    };
+  }
+
+  function resolveTimelineMessage(ev, detail) {
+    const items = getMessageItems(detail);
+    const item =
+      Number.isInteger(ev?.message_index) && ev.message_index >= 0
+        ? items[ev.message_index] || null
+        : null;
+    return String(item?.message ?? ev?.label ?? "");
+  }
+
+  function resolveTimelineSpanLabel(ev, detail) {
+    const tlCol = detail?.collectors?.find((c) => c.id === "timeline");
+    const spans = Array.isArray(tlCol?.data?.spans) ? tlCol.data.spans : [];
+    const span =
+      Number.isInteger(ev?.span_index) && ev.span_index >= 0 ? spans[ev.span_index] || null : null;
+    return String(span?.label ?? ev?.label ?? "");
+  }
+
+  function timelineShortLabel(ev, resolvedSql) {
+    const raw = String(ev?.label || "");
+    if (ev?.kind === "query" && ev?.op) {
+      const upperOp = String(ev.op).toUpperCase();
+      const prefix = `${upperOp} `;
+      const target =
+        raw.toUpperCase().startsWith(prefix) && raw.length > prefix.length
+          ? raw.slice(prefix.length)
+          : raw;
+      const sqlText = String(resolvedSql ?? ev.sql ?? "");
+      if (
+        upperOp === "SELECT" &&
+        /^\s*(?:\/\*[\s\S]*?\*\/\s*|--[^\n]*\n\s*|#[^\n]*\n\s*)*select\s+(?:distinct\s+)?count\s*\(/i.test(
+          sqlText,
+        )
+      ) {
+        return `${target} (count)`;
+      }
+      return target || "SQL";
+    }
+    if (ev?.kind === "message") return raw || "(empty message)";
+    if (ev?.kind === "span") return raw || "span";
+    return raw || "SQL";
+  }
+
+  function computeMergedWallMs(intervals) {
+    if (!intervals.length) return 0;
+    const sorted = [...intervals].sort((a, b) => a[0] - b[0]);
+    let total = 0;
+    let [curStart, curEnd] = sorted[0];
+    for (let i = 1; i < sorted.length; i += 1) {
+      const [s, e] = sorted[i];
+      if (s <= curEnd) {
+        if (e > curEnd) curEnd = e;
+      } else {
+        total += curEnd - curStart;
+        curStart = s;
+        curEnd = e;
+      }
+    }
+    return total + (curEnd - curStart);
+  }
+
+  function normalizeTimelineEvents(data, detail) {
+    if (Array.isArray(data?.events)) {
+      return data.events.map((ev, i) => ({
+        ...ev,
+        order: typeof ev?.order === "number" && Number.isFinite(ev.order) ? ev.order : i + 1,
+      }));
+    }
+
+    const raw = [];
+    const spans = Array.isArray(data?.spans) ? data.spans : [];
+    spans.forEach((s, idx) => {
+      const start = Number(s?.start_ms) || 0;
+      const dur = Number(s?.duration_ms) || 0;
+      raw.push({
+        kind: "span",
+        span_index: idx,
+        label: s?.label || "span",
+        start_ms: start,
+        duration_ms: dur,
+        end_ms: start + dur,
+        _rank: 0,
+        _src: idx,
+      });
     });
 
-    return `${
-      truncated > 0
-        ? `<div class="q-summary"><span class="badge warn">${esc(truncated)} truncated</span></div>`
-        : ""
-    }<div class="timeline">${[...baseRows, ...spanRows]
+    const queriesCol = detail?.collectors?.find((c) => c.id === "queries");
+    const statements = Array.isArray(queriesCol?.data?.statements)
+      ? queriesCol.data.statements
+      : [];
+    const exactCounts = new Map();
+    const sqlCounts = new Map();
+    for (const q of statements) {
+      const key = queryKey(q);
+      if (key !== null) exactCounts.set(key, (exactCounts.get(key) || 0) + 1);
+      const sqlKey = String(q?.sql ?? "");
+      sqlCounts.set(sqlKey, (sqlCounts.get(sqlKey) || 0) + 1);
+    }
+
+    const queryIntervals = statements
+      .map((q, idx) => {
+        const s = Number(q?.offset_ms) || 0;
+        const d = Number(q?.elapsed_ms) || 0;
+        return [s, s + d, idx];
+      })
+      .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const parallelSet = new Set();
+    if (queryIntervals.length >= 2) {
+      let maxEnd = queryIntervals[0][1];
+      let maxIdx = queryIntervals[0][2];
+      for (let i = 1; i < queryIntervals.length; i += 1) {
+        const [s, e, idx] = queryIntervals[i];
+        if (s < maxEnd) {
+          parallelSet.add(idx);
+          parallelSet.add(maxIdx);
+        }
+        if (e > maxEnd) {
+          maxEnd = e;
+          maxIdx = idx;
+        }
+      }
+    }
+
+    statements.forEach((q, idx) => {
+      const start = Number(q?.offset_ms) || 0;
+      const dur = Number(q?.elapsed_ms) || 0;
+      const sql = String(q?.sql || "").trim();
+      const summary = summarizeSqlFallback(sql);
+      const key = queryKey(q);
+      raw.push({
+        kind: "query",
+        op: summary.op,
+        query_index: idx,
+        label: summary.label,
+        sql,
+        start_ms: start,
+        duration_ms: dur,
+        end_ms: start + dur,
+        connection: q?.connection,
+        driver: q?.driver,
+        location: q?.location,
+        bindings_count: Array.isArray(q?.bindings) ? q.bindings.length : 0,
+        duplicate: key !== null && (exactCounts.get(key) || 0) > 1,
+        repeat_count: sqlCounts.get(String(q?.sql ?? "")) || 1,
+        parallel: parallelSet.has(idx),
+        joined_transaction: Boolean(q?.joined_transaction),
+        read: Boolean(q?.read),
+        _rank: 1,
+        _src: idx,
+      });
+    });
+
+    const msgItems = getMessageItems(detail);
+    msgItems.forEach((m, idx) => {
+      const start = Number(m?.offset_ms) || 0;
+      raw.push({
+        kind: "message",
+        message_index: idx,
+        level: m?.level || "info",
+        label: m?.message || "",
+        start_ms: start,
+        duration_ms: 0,
+        end_ms: start,
+        _rank: 2,
+        _src: idx,
+      });
+    });
+
+    raw.sort(
+      (a, b) =>
+        a.start_ms - b.start_ms ||
+        a._rank - b._rank ||
+        (a._rank === 0 ? b.duration_ms - a.duration_ms || b._src - a._src : a._src - b._src),
+    );
+
+    const activeSpans = [];
+    return raw.map((ev, i) => {
+      for (let j = activeSpans.length - 1; j >= 0; j -= 1) {
+        if (activeSpans[j].end <= ev.start_ms) activeSpans.splice(j, 1);
+      }
+      let depth = 0;
+      for (let j = activeSpans.length - 1; j >= 0; j -= 1) {
+        if (ev.end_ms <= activeSpans[j].end + 0.001) {
+          depth = activeSpans[j].depth + 1;
+          break;
+        }
+      }
+      if (ev.kind === "span" && ev.duration_ms > 0) {
+        activeSpans.push({ end: ev.end_ms, depth });
+      }
+      const { _rank, _src, ...rest } = ev;
+      return { ...rest, order: i + 1, depth };
+    });
+  }
+
+  function computeTimelineContext(data, detail) {
+    const parsedTotal = Number(data?.total_ms);
+    const rawTotal = Number.isFinite(parsedTotal) && parsedTotal > 0 ? parsedTotal : 0;
+    const allEvents = normalizeTimelineEvents(data, detail);
+    const maxEventEnd = allEvents.reduce((max, ev) => {
+      const end = Number(
+        ev?.end_ms ?? (Number(ev?.start_ms) || 0) + (Number(ev?.duration_ms) || 0),
+      );
+      return Math.max(max, Number.isFinite(end) ? end : 0);
+    }, 0);
+    const hasPositiveScale = Math.max(rawTotal, maxEventEnd) > 0;
+    const axisTotal = hasPositiveScale ? Math.max(rawTotal, maxEventEnd) : 1;
+    const sqlSumMs = Number(data?.sql_ms) || 0;
+    const sqlWallMs =
+      typeof data?.sql_wall_ms === "number" && Number.isFinite(data.sql_wall_ms)
+        ? data.sql_wall_ms
+        : Math.min(rawTotal, sqlSumMs);
+    const appMs =
+      typeof data?.app_ms === "number" && Number.isFinite(data.app_ms)
+        ? data.app_ms
+        : Math.max(0, rawTotal - sqlWallMs);
+    const sqlSharePct = rawTotal > 0 ? clampPct((sqlWallMs / rawTotal) * 100) : 0;
+    const appSharePct = rawTotal > 0 ? clampPct((appMs / rawTotal) * 100) : 0;
+
+    const queryEvents = allEvents.filter((e) => e.kind === "query");
+    const spanEvents = allEvents.filter((e) => e.kind === "span");
+    const msgEvents = allEvents.filter((e) => e.kind === "message");
+
+    // Compute inter-query gaps strictly over query intervals so enclosing spans
+    // do not advance prevEnd and hide idle/app gaps between child queries.
+    const gapByOrder = new Map();
+    let prevQueryEnd = 0;
+    for (const ev of queryEvents) {
+      const start = Number(ev.start_ms) || 0;
+      const end = Number(ev.end_ms ?? start + (Number(ev.duration_ms) || 0)) || start;
+      gapByOrder.set(ev.order, Math.max(0, start - prevQueryEnd));
+      if (end > prevQueryEnd) prevQueryEnd = end;
+    }
+
+    const queryOrderByOrder = new Map();
+    for (let i = 0; i < queryEvents.length; i += 1) {
+      queryOrderByOrder.set(queryEvents[i].order, i + 1);
+    }
+
+    const slowOrders = new Set();
+    let slowestQuery = null;
+    for (const ev of queryEvents) {
+      const dur = Number(ev.duration_ms) || 0;
+      if (!slowestQuery || dur > (Number(slowestQuery.duration_ms) || 0)) {
+        slowestQuery = ev;
+      }
+      const isAbsoluteSlow = dur >= SLOW_QUERY_MS;
+      const isDominant =
+        queryEvents.length >= 2 && rawTotal >= 1 && dur >= 1 && dur >= rawTotal * 0.35;
+      if (isAbsoluteSlow || isDominant) {
+        slowOrders.add(ev.order);
+      }
+    }
+
+    return {
+      rawTotal,
+      maxEventEnd,
+      hasPositiveScale,
+      axisTotal,
+      sqlSumMs,
+      sqlWallMs,
+      appMs,
+      sqlSharePct,
+      appSharePct,
+      allEvents,
+      queryEvents,
+      spanEvents,
+      msgEvents,
+      gapByOrder,
+      queryOrderByOrder,
+      slowOrders,
+      slowestQuery,
+    };
+  }
+
+  function coalesceOverviewSegments(items, axisTotal, toneFn, noun = "events") {
+    if (!items.length) return [];
+    const mapped = items.map((item) => {
+      const durMs = Number(item.duration_ms) || 0;
+      const rawLeft = clampPct(((Number(item.start_ms) || 0) / axisTotal) * 100);
+      const left = Math.min(rawLeft, 99.4);
+      const rawWidth = (durMs / axisTotal) * 100;
+      const width = Math.min(100 - left, Math.max(0.6, rawWidth));
+      return {
+        left,
+        right: Math.min(100, left + width),
+        tone: toneFn(item),
+        count: 1,
+        title: `#${item.order} ${item.label || item.kind || "event"} (${formatMs(durMs)})`,
+      };
+    });
+
+    if (mapped.length <= 120) return mapped;
+
+    const merged = [mapped[0]];
+    for (let i = 1; i < mapped.length; i += 1) {
+      const cur = mapped[i];
+      const prev = merged[merged.length - 1];
+      if (cur.tone === prev.tone && cur.left <= prev.right + 0.35) {
+        prev.right = Math.max(prev.right, cur.right);
+        prev.count += 1;
+        prev.title = `${prev.count} ${noun} (${prev.left.toFixed(0)}%–${prev.right.toFixed(0)}%)`;
+      } else {
+        merged.push(cur);
+      }
+    }
+    return merged;
+  }
+
+  function renderTimelineDetail(ev, ctx, detail) {
+    const totalMs = ctx.rawTotal || ctx.axisTotal;
+    const startMs = Number(ev.start_ms) || 0;
+    const durMs = Number(ev.duration_ms) || 0;
+    const endMs = Number(ev.end_ms ?? startMs + durMs) || startMs;
+    const sharePct = totalMs > 0 ? Math.min(100, (durMs / totalMs) * 100) : 0;
+    const detailId = `tl-detail-${esc(ev.order)}`;
+
+    if (ev.kind === "query") {
+      const resolved = resolveTimelineQuery(ev, detail);
+      const hasQueriesTab = Boolean(detail?.collectors?.some((c) => c.id === "queries"));
+      const gapBeforeMs = ctx.gapByOrder.get(ev.order) || 0;
+      const repeatCount = Number(ev.repeat_count) || 1;
+      const isSlow = ctx.slowOrders.has(ev.order);
+      const bindingsHtml = renderBindingsHtml(resolved.bindings, "tl-bindings");
+
+      const meta = [
+        `<span class="badge mono">Order #${esc(ev.order)}</span>`,
+        `<span class="badge mono">Start +${formatMs(startMs)}</span>`,
+        `<span class="badge mono">Duration ${formatMs(durMs)} (${sharePct.toFixed(1)}%)</span>`,
+        `<span class="badge mono">End +${formatMs(endMs)}</span>`,
+        gapBeforeMs > 0.01
+          ? `<span class="badge mono">Gap before +${formatMs(gapBeforeMs)}</span>`
+          : "",
+        resolved.connection || resolved.driver
+          ? `<span class="badge">${esc(resolved.connection || "db")}${resolved.driver ? ` · ${esc(resolved.driver)}` : ""}</span>`
+          : "",
+        resolved.read ? '<span class="badge info">Read</span>' : "",
+        !bindingsHtml && resolved.bindingsCount > 0
+          ? `<span class="badge mono">${esc(resolved.bindingsCount)} ${resolved.bindingsCount === 1 ? "binding" : "bindings"}</span>`
+          : "",
+        isSlow ? '<span class="badge err">Slow</span>' : "",
+        repeatCount >= N_PLUS_ONE_THRESHOLD
+          ? `<span class="badge err">N+1 (${esc(repeatCount)}×)</span>`
+          : "",
+        ev.duplicate ? '<span class="badge warn">Duplicate</span>' : "",
+        ev.parallel ? '<span class="badge info">Parallel</span>' : "",
+        resolved.joinedTransaction ? '<span class="badge info">In transaction</span>' : "",
+      ]
+        .filter(Boolean)
+        .join("");
+
+      return `
+        <div class="tl-detail" id="${detailId}">
+          <div class="tl-detail-top">
+            <code class="q-sql" tabindex="0">${esc(resolved.sql)}</code>
+            <div class="tl-detail-actions">
+              <button type="button" class="copy-btn" data-action="tl-copy-sql" data-tl-order="${esc(ev.order)}">Copy SQL</button>
+              ${
+                hasQueriesTab && Number.isInteger(ev.query_index) && ev.query_index >= 0
+                  ? `<button type="button" class="copy-btn" data-action="tl-jump-query" data-q-idx="${esc(ev.query_index)}">View in Queries</button>`
+                  : ""
+              }
+            </div>
+          </div>
+          ${bindingsHtml}
+          <div class="tl-detail-meta">${meta}</div>
+          ${resolved.location ? `<div class="tl-detail-loc mono">${esc(resolved.location)}</div>` : ""}
+        </div>`;
+    }
+
+    if (ev.kind === "span") {
+      const fullSpanLabel = resolveTimelineSpanLabel(ev, detail);
+      const innerQueries = [];
+      for (const other of ctx.queryEvents) {
+        const s = Number(other.start_ms) || 0;
+        const e = Number(other.end_ms ?? s + (Number(other.duration_ms) || 0)) || s;
+        if (s >= startMs - 0.01 && e <= endMs + 0.01) innerQueries.push(other);
+      }
+
+      const innerSumMs = innerQueries.reduce((acc, q) => acc + (Number(q.duration_ms) || 0), 0);
+      const innerWallMs = computeMergedWallMs(
+        innerQueries.map((q) => {
+          const s = Math.max(startMs, Number(q.start_ms) || 0);
+          const e = Math.min(endMs, Number(q.end_ms ?? s + (Number(q.duration_ms) || 0)) || s);
+          return [s, Math.max(s, e)];
+        }),
+      );
+      const selfMs = Math.max(0, durMs - innerWallMs);
+      const sqlBreakdown =
+        innerSumMs > innerWallMs + 0.05
+          ? `${formatMs(innerWallMs)} wall · ${formatMs(innerSumMs)} sum`
+          : formatMs(innerSumMs);
+
+      const meta = [
+        `<span class="badge mono">Order #${esc(ev.order)}</span>`,
+        `<span class="badge mono">Start +${formatMs(startMs)}</span>`,
+        `<span class="badge mono">Duration ${formatMs(durMs)} (${sharePct.toFixed(1)}%)</span>`,
+        `<span class="badge mono">End +${formatMs(endMs)}</span>`,
+        innerQueries.length
+          ? `<span class="badge mono">${esc(innerQueries.length)} ${innerQueries.length === 1 ? "query" : "queries"} (${sqlBreakdown})</span>`
+          : "",
+        innerQueries.length ? `<span class="badge mono">Self ${formatMs(selfMs)}</span>` : "",
+      ]
+        .filter(Boolean)
+        .join("");
+      return `
+        <div class="tl-detail" id="${detailId}">
+          ${fullSpanLabel ? `<div class="tl-detail-msg mono">${esc(fullSpanLabel)}</div>` : ""}
+          <div class="tl-detail-meta">${meta}</div>
+        </div>`;
+    }
+
+    const fullMsg = resolveTimelineMessage(ev, detail);
+    const levelTone = messageTone(ev.level || "info");
+    const atPct = totalMs > 0 ? Math.min(100, (startMs / totalMs) * 100) : 0;
+    return `
+      <div class="tl-detail" id="${detailId}">
+        <div class="tl-detail-msg">${esc(fullMsg || "(empty message)")}</div>
+        <div class="tl-detail-meta">
+          <span class="badge ${levelTone}">${esc(ev.level || "info")}</span>
+          <span class="badge mono">Order #${esc(ev.order)}</span>
+          <span class="badge mono">At +${formatMs(startMs)} (${atPct.toFixed(1)}% of request)</span>
+        </div>
+      </div>`;
+  }
+
+  function renderTimeline(data, detail) {
+    const ctx = computeTimelineContext(data, detail);
+    const {
+      rawTotal,
+      hasPositiveScale,
+      axisTotal,
+      sqlSumMs,
+      sqlWallMs,
+      appMs,
+      sqlSharePct,
+      appSharePct,
+      allEvents,
+      queryEvents,
+      spanEvents,
+      msgEvents,
+      queryOrderByOrder,
+      slowOrders,
+    } = ctx;
+
+    const validFilters = new Set(["all"]);
+    if (queryEvents.length) validFilters.add("query");
+    if (spanEvents.length) validFilters.add("span");
+    if (msgEvents.length) validFilters.add("message");
+    const activeFilter = validFilters.has(state.timelineFilter) ? state.timelineFilter : "all";
+
+    const visibleEvents = allEvents.filter(
+      (ev) => activeFilter === "all" || ev.kind === activeFilter,
+    );
+    const orderedEvents =
+      state.timelineSort === "duration"
+        ? [...visibleEvents].sort(
+            (a, b) =>
+              (Number(b.duration_ms) || 0) - (Number(a.duration_ms) || 0) || a.order - b.order,
+          )
+        : visibleEvents;
+
+    const renderedEvents = orderedEvents.slice(0, MAX_RENDERED_TIMELINE_EVENTS);
+    const hiddenEventCount = orderedEvents.length - renderedEvents.length;
+
+    const truncSpans = Number(data?.truncated_count) || 0;
+    const truncQueries = Number(data?.truncated_queries) || 0;
+    const truncMsgs = Number(data?.truncated_messages) || 0;
+    const truncTotal = truncSpans + truncQueries + truncMsgs;
+
+    const sqlMeta =
+      sqlSumMs > sqlWallMs + 0.05
+        ? `${formatMs(sqlWallMs)} wall · ${formatMs(sqlSumMs)} sum (${sqlSharePct.toFixed(0)}%)`
+        : `${formatMs(sqlSumMs)} (${sqlSharePct.toFixed(0)}%)`;
+
+    const filterBtns = [
+      ["all", `All (${allEvents.length})`],
+      queryEvents.length ? ["query", `Queries (${queryEvents.length})`] : null,
+      spanEvents.length ? ["span", `Spans (${spanEvents.length})`] : null,
+      msgEvents.length ? ["message", `Msgs (${msgEvents.length})`] : null,
+    ]
+      .filter(Boolean)
       .map(
-        ([label, cls, left, width, ms]) => `
-          <div class="tl-row">
-            <div class="tl-label" title="${esc(label)}">${esc(label)}</div>
-            <div class="tl-track"><div class="tl-fill ${cls}" data-left="${left.toFixed(1)}" data-width="${width.toFixed(1)}"></div></div>
-            <div class="tl-val mono">${formatMs(ms)}</div>
-          </div>`,
+        ([val, text]) =>
+          `<button type="button" class="seg-btn ${activeFilter === val ? "active" : ""}" data-action="tl-filter" data-filter="${val}" aria-pressed="${activeFilter === val}">${esc(text)}</button>`,
       )
-      .join("")}</div>`;
+      .join("");
+
+    const sortBtns = [
+      ["order", "Order"],
+      ["duration", "Slowest"],
+    ]
+      .map(
+        ([val, text]) =>
+          `<button type="button" class="seg-btn ${state.timelineSort === val ? "active" : ""}" data-action="tl-sort" data-sort="${val}" aria-pressed="${state.timelineSort === val}">${esc(text)}</button>`,
+      )
+      .join("");
+
+    const reqSpanSegsHtml = coalesceOverviewSegments(spanEvents, axisTotal, () => "span", "spans")
+      .map(
+        (seg) =>
+          `<span class="tl-seg span" data-left="${seg.left.toFixed(2)}" data-width="${Math.max(0.6, seg.right - seg.left).toFixed(2)}" title="${esc(seg.title)}"></span>`,
+      )
+      .join("");
+
+    const reqQuerySegsHtml = coalesceOverviewSegments(
+      queryEvents,
+      axisTotal,
+      (q) => timelineOpTone(q.op),
+      "queries",
+    )
+      .map(
+        (seg) =>
+          `<span class="tl-seg ${seg.tone}" data-left="${seg.left.toFixed(2)}" data-width="${Math.max(0.6, seg.right - seg.left).toFixed(2)}" title="${esc(seg.title)}"></span>`,
+      )
+      .join("");
+
+    const reqMsgTicksHtml = msgEvents
+      .slice(0, 120)
+      .map((m) => {
+        const left = clampPct(((Number(m.start_ms) || 0) / axisTotal) * 100);
+        const tone = messageTone(m.level || "info") || "muted";
+        return `<span class="tl-seg-tick ${tone}" data-left="${left.toFixed(2)}" title="${esc(m.level || "info")}: ${esc(truncateStr(m.label, 120))} (+${formatMs(Number(m.start_ms) || 0)})"></span>`;
+      })
+      .join("");
+
+    const requestLabel =
+      detail?.method && detail?.path ? `${detail.method} ${detail.path}` : "Total Request";
+
+    const rulerTitle = state.timelineSort === "duration" ? "Slowest First" : "Execution Order";
+    const rulerTicksHtml = hasPositiveScale
+      ? `
+          <span class="tl-tick start">0ms</span>
+          <span class="tl-tick mid q1" data-left="25">${formatMs(axisTotal * 0.25)}</span>
+          <span class="tl-tick mid q2" data-left="50">${formatMs(axisTotal * 0.5)}</span>
+          <span class="tl-tick mid q3" data-left="75">${formatMs(axisTotal * 0.75)}</span>
+          <span class="tl-tick end">${formatMs(axisTotal)}</span>`
+      : '<span class="tl-tick start">0ms</span>';
+
+    const rulerHtml = `
+      <div class="tl-ruler">
+        <div class="tl-ruler-label">${rulerTitle}</div>
+        <div class="tl-axis mono" aria-hidden="true">${rulerTicksHtml}</div>
+        <div class="tl-ruler-timing"><span class="tl-start">Start · </span>Dur</div>
+      </div>`;
+
+    const requestRowHtml = `
+      <div class="tl-item tl-item-request">
+        <div class="tl-row tl-row-request">
+          <div class="tl-name" title="${esc(requestLabel)}">
+            <span class="tl-kind req">REQ</span>
+            <span class="tl-text">${esc(requestLabel)}</span>
+          </div>
+          <div class="tl-track-cell" aria-hidden="true">
+            <div class="tl-req-bar" title="Total ${formatMs(rawTotal)} · App ${formatMs(appMs)} · SQL ${formatMs(sqlSumMs)}">
+              ${reqSpanSegsHtml}${reqQuerySegsHtml}${reqMsgTicksHtml}
+            </div>
+          </div>
+          <div class="tl-timing mono">
+            <span class="tl-start">0ms</span>
+            <span class="tl-dur">${formatMs(rawTotal)}</span>
+          </div>
+        </div>
+      </div>`;
+
+    const rowsHtml = renderedEvents
+      .map((ev) => {
+        const startMs = Number(ev.start_ms) || 0;
+        const durMs = Number(ev.duration_ms) || 0;
+        const rawLeft = hasPositiveScale ? clampPct((startMs / axisTotal) * 100) : 0;
+        const left = ev.kind === "message" ? rawLeft : Math.min(rawLeft, 99.2);
+        const width =
+          ev.kind === "message"
+            ? 0
+            : Math.min(
+                100 - left,
+                Math.max(0.5, hasPositiveScale ? (durMs / axisTotal) * 100 : 0.5),
+              );
+        const key = `${detail?.id || "req"}:${ev.order}`;
+        const expanded = state.timelineExpandedKey === key;
+        const depth =
+          state.timelineSort === "order"
+            ? Math.max(0, Math.min(4, Math.floor(Number(ev.depth) || 0)))
+            : 0;
+
+        let kindTag = "";
+        let barHtml = "";
+        let labelText = "";
+        let subLabel = "";
+        let extraBadges = "";
+
+        if (ev.kind === "query") {
+          const resolved = resolveTimelineQuery(ev, detail);
+          const tone = timelineOpTone(ev.op);
+          const qNum = queryOrderByOrder.get(ev.order);
+          const repeatCount = Number(ev.repeat_count) || 1;
+          const isSlow = slowOrders.has(ev.order);
+          labelText = timelineShortLabel(ev, resolved.sql) || `Query #${qNum}`;
+          kindTag = `<span class="tl-kind ${tone}">${esc(ev.op || "SQL")}</span>`;
+          if (isSlow) extraBadges += '<span class="tl-mini err">SLOW</span>';
+          if (repeatCount >= N_PLUS_ONE_THRESHOLD) {
+            extraBadges += `<span class="tl-mini err">${esc(repeatCount)}×</span>`;
+          } else if (ev.duplicate) {
+            extraBadges += '<span class="tl-mini warn">DUP</span>';
+          }
+          if (ev.parallel) extraBadges += '<span class="tl-mini info">PAR</span>';
+          if (resolved.joinedTransaction) extraBadges += '<span class="tl-mini info">TX</span>';
+          const locHint = shortLocation(resolved.location);
+          if (locHint) subLabel = `<span class="tl-sub mono">${esc(locHint)}</span>`;
+
+          const barRightEdge = left + width;
+          let inlineVal = "";
+          if (barRightEdge <= 72) {
+            inlineVal = `<span class="tl-inline-val mono after" data-left="${barRightEdge.toFixed(2)}">${formatMs(durMs)}</span>`;
+          } else if (left >= 28) {
+            inlineVal = `<span class="tl-inline-val mono before" data-left="${left.toFixed(2)}">${formatMs(durMs)}</span>`;
+          }
+          barHtml = `
+            <span class="tl-bar ${tone}${ev.duplicate ? " dup" : ""}${isSlow ? " slow" : ""}" data-left="${left.toFixed(2)}" data-width="${width.toFixed(2)}"></span>
+            ${inlineVal}`;
+        } else if (ev.kind === "span") {
+          labelText = timelineShortLabel(ev);
+          kindTag = '<span class="tl-kind span">SPAN</span>';
+          const barRightEdge = left + width;
+          let inlineVal = "";
+          if (barRightEdge <= 72) {
+            inlineVal = `<span class="tl-inline-val mono after" data-left="${barRightEdge.toFixed(2)}">${formatMs(durMs)}</span>`;
+          } else if (left >= 28) {
+            inlineVal = `<span class="tl-inline-val mono before" data-left="${left.toFixed(2)}">${formatMs(durMs)}</span>`;
+          }
+          barHtml = `
+            <span class="tl-bar span" data-left="${left.toFixed(2)}" data-width="${width.toFixed(2)}"></span>
+            ${inlineVal}`;
+        } else {
+          labelText = timelineShortLabel(ev);
+          const lvl = messageTone(ev.level || "info") || "muted";
+          kindTag = `<span class="tl-kind ${lvl}">${esc((ev.level || "info").toUpperCase())}</span>`;
+          const pinLeft = Math.max(1.2, Math.min(98.8, left));
+          barHtml = `<span class="tl-pin ${lvl}" data-left="${pinLeft.toFixed(2)}"></span>`;
+        }
+
+        const seqTitle =
+          ev.kind === "query"
+            ? `Timeline #${ev.order} (Query ${queryOrderByOrder.get(ev.order)} of ${queryEvents.length})`
+            : `Timeline #${ev.order}`;
+        const tooltipLabel =
+          ev.kind === "query" ? truncateStr(ev.sql || ev.label, 180) : truncateStr(ev.label, 180);
+        const rowTitle = `#${ev.order} ${tooltipLabel} · Start +${formatMs(startMs)}${ev.kind === "message" ? "" : ` · Duration ${formatMs(durMs)}`}`;
+
+        const detailHtml = expanded ? renderTimelineDetail(ev, ctx, detail) : "";
+        const ariaControls = expanded ? ` aria-controls="tl-detail-${esc(ev.order)}"` : "";
+
+        return `
+          <div class="tl-item ${expanded ? "expanded" : ""}" data-tl-order="${esc(ev.order)}">
+            <button type="button" class="tl-row tl-row-event" aria-expanded="${expanded}"${ariaControls} data-action="tl-toggle" data-tl-key="${esc(key)}" data-tl-order="${esc(ev.order)}" title="${esc(rowTitle)}">
+              <span class="tl-name" data-depth="${depth}">
+                <span class="tl-chev" aria-hidden="true">${expanded ? "▾" : "▸"}</span>
+                ${depth > 0 ? '<span class="tl-tree" aria-hidden="true">└</span>' : ""}
+                <span class="tl-ord mono" title="${esc(seqTitle)}">#${esc(ev.order)}</span>
+                ${kindTag}
+                <span class="tl-text${subLabel ? " has-sub" : ""}">${esc(labelText)}</span>
+                ${subLabel}
+                ${extraBadges}
+              </span>
+              <span class="tl-track-cell" aria-hidden="true">${barHtml}</span>
+              <span class="tl-timing mono">
+                <span class="tl-start">+${formatMs(startMs)}</span>
+                <span class="tl-dur">${ev.kind === "message" ? "event" : formatMs(durMs)}</span>
+              </span>
+            </button>
+            ${detailHtml}
+          </div>`;
+      })
+      .join("");
+
+    const capFooter =
+      hiddenEventCount > 0
+        ? `<div class="tl-hint">Showing first ${renderedEvents.length} of ${orderedEvents.length} timeline events.</div>`
+        : "";
+
+    const emptyNotice = !allEvents.length
+      ? '<div class="tl-hint">No SQL queries, messages, or spans recorded for this request. Wrap code with <code>laravel_rust_lens::measure("label", async { ... })</code> to trace custom spans.</div>'
+      : !orderedEvents.length
+        ? '<div class="tl-hint">No timeline events match the selected filter.</div>'
+        : "";
+
+    const bottleneckBadge =
+      slowOrders.size > 0 && ctx.slowestQuery
+        ? `<span class="sep" aria-hidden="true">·</span><span class="badge err mono">Slowest: ${esc(timelineShortLabel(ctx.slowestQuery, resolveTimelineQuery(ctx.slowestQuery, detail).sql))} (${formatMs(Number(ctx.slowestQuery.duration_ms) || 0)})</span>`
+        : "";
+
+    return `
+      <div class="tl-header">
+        <div class="tl-stats">
+          <span class="tl-stat">Total <strong class="mono">${formatMs(rawTotal)}</strong></span>
+          <span class="sep" aria-hidden="true">·</span>
+          <span class="tl-stat"><span class="tl-dot app" aria-hidden="true"></span>App <strong class="mono">${formatMs(appMs)}</strong> <span class="tl-muted">(${appSharePct.toFixed(0)}%)</span></span>
+          <span class="sep" aria-hidden="true">·</span>
+          <span class="tl-stat"><span class="tl-dot sql" aria-hidden="true"></span>SQL <strong class="mono">${esc(queryEvents.length)}q</strong> <span class="tl-muted">${sqlMeta}</span></span>
+          ${
+            spanEvents.length
+              ? `<span class="sep" aria-hidden="true">·</span><span class="tl-stat"><span class="tl-dot span" aria-hidden="true"></span><strong class="mono">${esc(spanEvents.length)}</strong> ${spanEvents.length === 1 ? "span" : "spans"}</span>`
+              : ""
+          }
+          ${bottleneckBadge}
+          ${
+            truncTotal > 0
+              ? `<span class="sep" aria-hidden="true">·</span><span class="badge warn">${esc(truncTotal)} truncated</span>`
+              : ""
+          }
+        </div>
+        ${
+          allEvents.length > 0
+            ? `<div class="tl-controls">
+                ${validFilters.size > 2 ? `<div class="seg-group" role="group" aria-label="Filter timeline">${filterBtns}</div>` : ""}
+                ${allEvents.length > 1 ? `<div class="seg-group" role="group" aria-label="Sort timeline">${sortBtns}</div>` : ""}
+              </div>`
+            : ""
+        }
+      </div>
+      <div class="tl-board">
+        ${rulerHtml}
+        ${requestRowHtml}
+        ${rowsHtml}
+        ${capFooter}
+        ${emptyNotice}
+      </div>`;
   }
 
   function renderGeneric(data) {
@@ -652,26 +1448,30 @@
       ? `:host {
           color-scheme: dark;
           --lens-bg: #0f0f10; --lens-bg-bar: #161618; --lens-bg-float: #1c1c20; --lens-bg-muted: #1e1e21; --lens-bg-hover: #27272a;
-          --lens-border: #2a2a2e; --lens-border-float: #3a3a42; --lens-fg: #f4f4f5; --lens-fg-muted: #a1a1aa; --lens-accent: #f97316;
+          --lens-border: #2a2a2e; --lens-border-float: #3a3a42; --lens-fg: #f4f4f5; --lens-fg-muted: #a1a1aa; --lens-accent: #f97316; --lens-accent-fg: #fb923c;
           --lens-shadow-pill: 0 10px 28px rgba(0,0,0,0.55), 0 2px 8px rgba(0,0,0,0.38), inset 0 1px 0 rgba(255,255,255,0.07);
           --lens-shadow-bar: 0 -12px 32px rgba(0,0,0,0.5), 0 -2px 10px rgba(0,0,0,0.32);
           --lens-ok-bg: rgba(34,197,94,0.14); --lens-ok-fg: #4ade80;
           --lens-warn-bg: rgba(245,158,11,0.14); --lens-warn-fg: #fbbf24; --lens-warn-strong: #fbbf24; --lens-err-strong: #f87171;
           --lens-err-bg: rgba(239,68,68,0.14); --lens-err-fg: #f87171;
           --lens-info-bg: rgba(59,130,246,0.14); --lens-info-fg: #60a5fa;
-          --lens-span-fg: #a78bfa;
+          --lens-span-bg: rgba(167,139,250,0.16); --lens-span-fg: #c4b5fd;
+          --lens-accent-bg: rgba(249,115,22,0.16);
+          --lens-grid-line: rgba(255,255,255,0.06);
         }`
       : `:host {
           color-scheme: light;
           --lens-bg: #ffffff; --lens-bg-bar: #f8f8f9; --lens-bg-float: #ffffff; --lens-bg-muted: #f4f4f5; --lens-bg-hover: #ececee;
-          --lens-border: #e4e4e7; --lens-border-float: #d4d4d8; --lens-fg: #18181b; --lens-fg-muted: #71717a; --lens-accent: #ea580c;
+          --lens-border: #e4e4e7; --lens-border-float: #d4d4d8; --lens-fg: #18181b; --lens-fg-muted: #52525b; --lens-accent: #ea580c; --lens-accent-fg: #9a3412;
           --lens-shadow-pill: 0 8px 24px rgba(0,0,0,0.12), 0 2px 6px rgba(0,0,0,0.08);
           --lens-shadow-bar: 0 -8px 24px rgba(0,0,0,0.1), 0 -2px 6px rgba(0,0,0,0.06);
-          --lens-ok-bg: rgba(22,163,74,0.12); --lens-ok-fg: #15803d;
-          --lens-warn-bg: rgba(217,119,6,0.12); --lens-warn-fg: #b45309; --lens-warn-strong: #92400e; --lens-err-strong: #991b1b;
+          --lens-ok-bg: rgba(22,163,74,0.12); --lens-ok-fg: #166534;
+          --lens-warn-bg: rgba(217,119,6,0.12); --lens-warn-fg: #92400e; --lens-warn-strong: #92400e; --lens-err-strong: #991b1b;
           --lens-err-bg: rgba(220,38,38,0.12); --lens-err-fg: #b91c1c;
           --lens-info-bg: rgba(37,99,235,0.12); --lens-info-fg: #1d4ed8;
-          --lens-span-fg: #7c3aed;
+          --lens-span-bg: rgba(124,58,237,0.12); --lens-span-fg: #6d28d9;
+          --lens-accent-bg: rgba(234,88,12,0.12);
+          --lens-grid-line: rgba(24,24,27,0.07);
         }`;
   }
 
@@ -697,6 +1497,7 @@
     .tabs::-webkit-scrollbar { display: none; }
     .tab { appearance: none; border: none; background: transparent; color: var(--lens-fg-muted); font: inherit; font-weight: 500; padding: 4px 8px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; flex-shrink: 0; }
     .tab:hover, .tab.active { background: var(--lens-bg-hover); color: var(--lens-fg); }
+    .tab:focus-visible, .icon-btn:focus-visible, .badge-btn:focus-visible, .copy-btn:focus-visible, .seg-btn:focus-visible, .tl-detail .q-sql:focus-visible { outline: 2px solid var(--lens-accent); outline-offset: -1px; }
     .tab-count { font-size: 10px; padding: 0 5px; border-radius: 999px; background: var(--lens-bg-muted); color: var(--lens-fg-muted); font-variant-numeric: tabular-nums; }
     .tab-count.warn { background: var(--lens-warn-bg); color: var(--lens-warn-fg); }
     .tab-count.err { background: var(--lens-err-bg); color: var(--lens-err-fg); }
@@ -707,7 +1508,7 @@
     .select:hover { background-color: var(--lens-bg-hover); }
     .icon-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; height: 24px; border: 1px solid var(--lens-border); background: var(--lens-bg-muted); color: var(--lens-fg-muted); border-radius: 6px; padding: 0 8px; font: inherit; font-size: 11px; cursor: pointer; flex-shrink: 0; }
     .icon-btn:hover { background: var(--lens-bg-hover); color: var(--lens-fg); }
-    .icon-btn.active { border-color: var(--lens-accent); color: var(--lens-accent); }
+    .icon-btn.active { border-color: var(--lens-accent); color: var(--lens-accent-fg); }
     .panel { overflow: auto; overscroll-behavior: contain; padding: 10px 12px; background: var(--lens-bg); max-height: calc(100dvh - 48px); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
     .empty { color: var(--lens-fg-muted); padding: 20px 8px; text-align: center; }
@@ -722,7 +1523,10 @@
     .badge-btn.err.active { border-color: var(--lens-err-fg); }
     .sep { opacity: 0.5; }
     .q-list { display: flex; flex-direction: column; gap: 6px; }
-    .q-row { border: 1px solid var(--lens-border); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); }
+    .q-row { border: 1px solid var(--lens-border); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); transition: border-color 200ms ease, box-shadow 200ms ease; }
+    .q-row.q-dup { border-color: var(--lens-warn-fg); }
+    .q-run.q-highlight { box-shadow: 0 0 0 2px var(--lens-accent-bg); }
+    .q-row.q-highlight { border-color: var(--lens-accent); box-shadow: 0 0 0 2px var(--lens-accent-bg); }
     .q-group { --grp-fg: var(--lens-err-fg); --grp-bg: var(--lens-err-bg); --grp-strong: var(--lens-err-strong); --ease: cubic-bezier(0.2, 0.8, 0.2, 1); border: 1px solid var(--lens-border); border-radius: 8px; background: var(--lens-bg-bar); overflow: clip; transition: border-color 0.15s, background 0.15s; }
     .q-group.dup { --grp-fg: var(--lens-warn-fg); --grp-bg: var(--lens-warn-bg); --grp-strong: var(--lens-warn-strong); }
     .q-group:hover, .q-group.open { border-color: color-mix(in srgb, var(--grp-fg) 55%, var(--lens-border)); }
@@ -748,7 +1552,7 @@
     .q-group.open .q-runs { grid-template-rows: 1fr; visibility: visible; transition: grid-template-rows 0.25s var(--ease), visibility 0s; }
     .q-runs-clip { overflow: hidden; min-height: 0; }
     .q-runs-panel { padding: 2px 12px 6px 64px; border-top: 1px solid var(--lens-border); }
-    .q-run { display: flex; align-items: center; gap: 12px; padding: 6px 0; opacity: 0; transform: translateY(-4px); transition: opacity 0.2s var(--ease), transform 0.2s var(--ease); }
+    .q-run { border-radius: 6px; transition: box-shadow 200ms ease; display: flex; align-items: center; gap: 12px; padding: 6px 0; opacity: 0; transform: translateY(-4px); transition: opacity 0.2s var(--ease), transform 0.2s var(--ease); }
     .q-group.open .q-run { opacity: 1; transform: none; }
     .q-group.open .q-run:nth-child(2) { transition-delay: 0.03s; }
     .q-group.open .q-run:nth-child(3) { transition-delay: 0.06s; }
@@ -799,16 +1603,102 @@
     .kv-table th { width: 30%; max-width: 220px; color: var(--lens-fg-muted); font-weight: 500; }
     .split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
     .section-title { font-weight: 600; margin-bottom: 6px; color: var(--lens-fg); }
-    .timeline { display: flex; flex-direction: column; gap: 10px; max-width: 760px; padding: 4px 0; }
-    .tl-row { display: grid; grid-template-columns: minmax(110px, 180px) 1fr 72px; align-items: center; gap: 10px; }
-    .tl-label { color: var(--lens-fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .tl-track { height: 10px; background: var(--lens-bg-muted); border-radius: 999px; overflow: hidden; }
-    .tl-fill { height: 100%; border-radius: 999px; }
-    .tl-fill.total { background: var(--lens-info-fg); }
-    .tl-fill.app { background: var(--lens-ok-fg); }
-    .tl-fill.sql { background: var(--lens-accent); }
-    .tl-fill.span { background: var(--lens-span-fg); }
-    .tl-val { text-align: right; color: var(--lens-fg); }
+    .tl-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 0 0 8px; margin-bottom: 8px; border-bottom: 1px solid var(--lens-border); color: var(--lens-fg-muted); }
+    .tl-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .tl-stat { display: inline-flex; align-items: center; gap: 4px; }
+    .tl-stat strong { color: var(--lens-fg); font-weight: 600; }
+    .tl-muted { color: var(--lens-fg-muted); font-size: 11px; }
+    .tl-dot { width: 7px; height: 7px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
+    .tl-dot.app { background: var(--lens-ok-fg); }
+    .tl-dot.sql { background: var(--lens-accent); }
+    .tl-dot.span { background: var(--lens-span-fg); }
+    .tl-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .seg-group { display: inline-flex; align-items: center; background: var(--lens-bg-muted); border: 1px solid var(--lens-border); border-radius: 6px; padding: 1px; gap: 1px; }
+    .seg-btn { appearance: none; border: none; background: transparent; color: var(--lens-fg-muted); font: inherit; font-size: 11px; font-weight: 500; padding: 2px 7px; border-radius: 4px; cursor: pointer; white-space: nowrap; transition: background-color 140ms ease, color 140ms ease; }
+    .seg-btn:hover { color: var(--lens-fg); }
+    .seg-btn.active { background: var(--lens-bg-float); color: var(--lens-fg); box-shadow: 0 1px 2px rgba(0,0,0,0.12); }
+    .tl-board { border: 1px solid var(--lens-border); border-radius: 8px; overflow: hidden; background: var(--lens-bg-bar); }
+    .tl-ruler { display: grid; grid-template-columns: minmax(180px, 310px) 1fr 134px; align-items: center; gap: 10px; padding: 5px 10px; background: var(--lens-bg-muted); border-bottom: 1px solid var(--lens-border); font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; color: var(--lens-fg-muted); }
+    .tl-axis { position: relative; height: 14px; text-transform: none; letter-spacing: 0; font-weight: 500; }
+    .tl-tick { position: absolute; top: 0; line-height: 14px; white-space: nowrap; }
+    .tl-tick.start { left: 0; }
+    .tl-tick.mid { transform: translateX(-50%); }
+    .tl-tick.end { right: 0; }
+    .tl-ruler-timing { text-align: right; }
+    .tl-item { border-bottom: 1px solid var(--lens-border); }
+    .tl-item:last-child { border-bottom: none; }
+    .tl-item-request { background: var(--lens-bg); }
+    .tl-item.expanded { background: var(--lens-bg); }
+    .tl-row { display: grid; grid-template-columns: minmax(180px, 310px) 1fr 134px; align-items: center; gap: 10px; min-height: 28px; padding: 4px 10px; width: 100%; }
+    .tl-row-event { appearance: none; border: none; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; transition: background-color 120ms ease; }
+    .tl-row-event:hover { background: var(--lens-bg-hover); }
+    .tl-row-event:focus-visible { outline: 2px solid var(--lens-accent); outline-offset: -2px; }
+    .tl-name { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; padding-left: calc(var(--tl-depth, 0) * var(--tl-indent, 14px)); }
+    .tl-chev { color: var(--lens-fg-muted); font-size: 10px; width: 10px; text-align: center; flex-shrink: 0; }
+    .tl-tree { color: var(--lens-fg-muted); opacity: 0.55; font-size: 11px; flex-shrink: 0; }
+    .tl-ord { color: var(--lens-fg-muted); font-size: 10px; min-width: 18px; flex-shrink: 0; }
+    .tl-kind { display: inline-flex; align-items: center; justify-content: center; padding: 1px 5px; border-radius: 4px; font-size: 10px; font-weight: 600; letter-spacing: 0.02em; flex-shrink: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .tl-kind.req { background: var(--lens-ok-bg); color: var(--lens-ok-fg); }
+    .tl-kind.select { background: var(--lens-accent-bg); color: var(--lens-accent-fg); }
+    .tl-kind.insert { background: var(--lens-ok-bg); color: var(--lens-ok-fg); }
+    .tl-kind.update { background: var(--lens-warn-bg); color: var(--lens-warn-fg); }
+    .tl-kind.delete { background: var(--lens-err-bg); color: var(--lens-err-fg); }
+    .tl-kind.tx { background: var(--lens-info-bg); color: var(--lens-info-fg); }
+    .tl-kind.span { background: var(--lens-span-bg); color: var(--lens-span-fg); }
+    .tl-kind.info { background: var(--lens-info-bg); color: var(--lens-info-fg); }
+    .tl-kind.warn { background: var(--lens-warn-bg); color: var(--lens-warn-fg); }
+    .tl-kind.err { background: var(--lens-err-bg); color: var(--lens-err-fg); }
+    .tl-kind.muted { background: var(--lens-bg-muted); color: var(--lens-fg-muted); }
+    .tl-text { color: var(--lens-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; min-width: 0; }
+    .tl-text.has-sub { flex: 0 1 auto; max-width: 58%; }
+    .tl-sub { color: var(--lens-fg-muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 2 auto; }
+    .tl-mini { font-size: 9.5px; font-weight: 600; padding: 0 4px; border-radius: 3px; flex-shrink: 0; }
+    .tl-mini.warn { background: var(--lens-warn-bg); color: var(--lens-warn-fg); }
+    .tl-mini.info { background: var(--lens-info-bg); color: var(--lens-info-fg); }
+    .tl-mini.err { background: var(--lens-err-bg); color: var(--lens-err-fg); }
+    .tl-track-cell { position: relative; height: 20px; display: flex; align-items: center; overflow: hidden; background-image: linear-gradient(to right, transparent calc(25% - 1px), var(--lens-grid-line) calc(25% - 1px), var(--lens-grid-line) 25%, transparent 25%, transparent calc(50% - 1px), var(--lens-grid-line) calc(50% - 1px), var(--lens-grid-line) 50%, transparent 50%, transparent calc(75% - 1px), var(--lens-grid-line) calc(75% - 1px), var(--lens-grid-line) 75%, transparent 75%); }
+    .tl-req-bar { position: relative; width: 100%; height: 10px; border-radius: 4px; background: var(--lens-ok-bg); border: 1px solid var(--lens-border); overflow: hidden; }
+    .tl-seg { position: absolute; top: 0; bottom: 0; min-width: 2px; border-radius: 2px; opacity: 0.92; }
+    .tl-seg.span { background: var(--lens-span-fg); opacity: 0.35; }
+    .tl-seg.select { background: var(--lens-accent); }
+    .tl-seg.insert { background: var(--lens-ok-fg); }
+    .tl-seg.update { background: var(--lens-warn-fg); }
+    .tl-seg.delete { background: var(--lens-err-fg); }
+    .tl-seg.tx { background: var(--lens-info-fg); }
+    .tl-seg-tick { position: absolute; top: 0; bottom: 0; width: 2px; transform: translateX(-1px); }
+    .tl-seg-tick.info { background: var(--lens-info-fg); }
+    .tl-seg-tick.warn { background: var(--lens-warn-fg); }
+    .tl-seg-tick.err { background: var(--lens-err-fg); }
+    .tl-seg-tick.muted { background: var(--lens-fg-muted); }
+    .tl-bar { position: absolute; top: 4px; height: 12px; min-width: 3px; border-radius: 3px; display: block; }
+    .tl-bar.select { background: var(--lens-accent); }
+    .tl-bar.insert { background: var(--lens-ok-fg); }
+    .tl-bar.update { background: var(--lens-warn-fg); }
+    .tl-bar.delete { background: var(--lens-err-fg); }
+    .tl-bar.tx { background: var(--lens-info-fg); }
+    .tl-bar.span { background: var(--lens-span-fg); opacity: 0.85; }
+    .tl-bar.dup { box-shadow: 0 0 0 1px var(--lens-warn-fg); }
+    .tl-bar.slow { box-shadow: 0 0 0 1px var(--lens-err-fg); }
+    .tl-inline-val { position: absolute; top: 50%; transform: translateY(-50%); font-size: 10px; color: var(--lens-fg-muted); white-space: nowrap; pointer-events: none; }
+    .tl-inline-val.after { margin-left: 5px; }
+    .tl-inline-val.before { transform: translate(calc(-100% - 5px), -50%); }
+    .tl-pin { position: absolute; top: 50%; width: 8px; height: 8px; border-radius: 2px; transform: translate(-50%, -50%) rotate(45deg); }
+    .tl-pin.info { background: var(--lens-info-fg); }
+    .tl-pin.warn { background: var(--lens-warn-fg); }
+    .tl-pin.err { background: var(--lens-err-fg); }
+    .tl-pin.muted { background: var(--lens-fg-muted); }
+    .tl-timing { display: flex; align-items: baseline; justify-content: flex-end; gap: 6px; white-space: nowrap; font-size: 11px; }
+    .tl-start { color: var(--lens-fg-muted); font-size: 10.5px; }
+    .tl-dur { color: var(--lens-fg); font-weight: 600; min-width: 52px; text-align: right; }
+    .tl-detail { padding: 8px 12px 10px; border-top: 1px dashed var(--lens-border); background: var(--lens-bg); display: flex; flex-direction: column; gap: 6px; }
+    .tl-detail .q-sql { max-height: 220px; overflow: auto; }
+    .tl-bindings { margin-top: 0; padding-left: 0; }
+    .tl-detail-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; }
+    .tl-detail-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+    .tl-detail-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+    .tl-detail-loc { font-size: 11px; color: var(--lens-fg-muted); overflow-wrap: anywhere; }
+    .tl-detail-msg { color: var(--lens-fg); white-space: pre-wrap; overflow-wrap: anywhere; }
+    .tl-hint { color: var(--lens-fg-muted); padding: 14px 12px; text-align: center; font-size: 11.5px; }
     .msg-text { flex: 1; color: var(--lens-fg); overflow-wrap: anywhere; }
     .msg-empty-text { min-width: 0; }
     .msg-row-err { border-color: var(--lens-err-fg); }
@@ -820,9 +1710,10 @@
     .msg-ctx .msg-field-key { color: var(--lens-info-fg); opacity: 0.78; }
     .msg-loc { margin-top: 4px; font-size: 11px; color: var(--lens-fg-muted); overflow-wrap: anywhere; }
     .json-pre { margin: 0; white-space: pre-wrap; word-break: break-word; color: var(--lens-fg); }
+    @media (prefers-reduced-motion: reduce) { .mini-btn, .q-row, .seg-btn, .tl-row-event { transition: none; } }
     @media (max-width: 960px) { .pill { display: none; } }
-    @media (max-width: 720px) { .split { grid-template-columns: 1fr; } .select { max-width: 150px; } }
-    @media (max-width: 520px) { .brand-label { display: none; } .select { max-width: 110px; } }
+    @media (max-width: 720px) { .split { grid-template-columns: 1fr; } .select { max-width: 150px; } .tl-ruler, .tl-row { grid-template-columns: minmax(120px, 160px) 1fr 68px; gap: 6px; } .tl-start, .tl-sub, .tl-tick.q1, .tl-tick.q3 { display: none; } .tl-text.has-sub { max-width: none; } .tl-name { --tl-indent: 8px; } }
+    @media (max-width: 520px) { .brand-label { display: none; } .select { max-width: 110px; } .tl-inline-val, .tl-tick.q2 { display: none; } }
   `;
 
   const supportsAdopted =
@@ -907,9 +1798,29 @@
   }
 
   function applyTimelineWidths() {
-    el.panel.querySelectorAll(".tl-fill[data-width]").forEach((bar) => {
-      bar.style.marginLeft = `${bar.getAttribute("data-left") || "0"}%`;
-      bar.style.width = `${bar.getAttribute("data-width") || "0"}%`;
+    if (!el.panel.querySelector(".tl-board")) return;
+    el.panel.querySelectorAll(".tl-bar[data-width], .tl-seg[data-width]").forEach((bar) => {
+      const left = clampPct(Number(bar.getAttribute("data-left")));
+      const width = clampPct(Number(bar.getAttribute("data-width")));
+      bar.style.left = `${left}%`;
+      bar.style.width = `${width}%`;
+    });
+    el.panel
+      .querySelectorAll(
+        ".tl-pin[data-left], .tl-seg-tick[data-left], .tl-inline-val[data-left], .tl-tick[data-left]",
+      )
+      .forEach((node) => {
+        const left = clampPct(Number(node.getAttribute("data-left")));
+        node.style.left = `${left}%`;
+      });
+    el.panel.querySelectorAll(".tl-name[data-depth]").forEach((node) => {
+      const depth = Math.max(
+        0,
+        Math.min(4, Math.floor(Number(node.getAttribute("data-depth")) || 0)),
+      );
+      if (depth > 0) {
+        node.style.setProperty("--tl-depth", String(depth));
+      }
     });
   }
 
@@ -1060,7 +1971,9 @@
         } else {
           el.panel.innerHTML = String(rendered ?? "");
         }
-        applyTimelineWidths();
+        if (active.id === "timeline") {
+          applyTimelineWidths();
+        }
       } catch (err) {
         console.error(`[laravel-rust-lens] Renderer "${active.id}" failed:`, err);
         el.panel.innerHTML = `<div class="err-box">Renderer <strong>${esc(active.id)}</strong> failed: ${esc(err?.message || err)}</div>`;
@@ -1283,6 +2196,136 @@
       }
       return;
     }
+    if (action === "tl-filter") {
+      const next = target.getAttribute("data-filter") || "all";
+      if (state.timelineFilter !== next) {
+        state.timelineFilter = next;
+        const summary = selectedSummary();
+        const activeMeta = resolveTab(summary?.collectors || []);
+        renderPanel(summary, activeMeta, true);
+        el.panel.scrollTop = 0;
+        el.panel
+          .querySelector(`[data-action="tl-filter"][data-filter="${CSS.escape(next)}"]`)
+          ?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (action === "tl-sort") {
+      const next = target.getAttribute("data-sort") || "order";
+      if (state.timelineSort !== next) {
+        state.timelineSort = next;
+        const summary = selectedSummary();
+        const activeMeta = resolveTab(summary?.collectors || []);
+        renderPanel(summary, activeMeta, true);
+        el.panel.scrollTop = 0;
+        el.panel
+          .querySelector(`[data-action="tl-sort"][data-sort="${CSS.escape(next)}"]`)
+          ?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (action === "tl-toggle") {
+      const key = target.getAttribute("data-tl-key");
+      const order = Number(target.getAttribute("data-tl-order"));
+      const itemEl = target.closest(".tl-item");
+      const wasExpanded = state.timelineExpandedKey === key;
+
+      // Collapse previously expanded item in-place (O(1) DOM update)
+      const prevExpanded = el.panel.querySelector(".tl-item.expanded");
+      if (prevExpanded && prevExpanded !== itemEl) {
+        prevExpanded.classList.remove("expanded");
+        const prevBtn = prevExpanded.querySelector('[data-action="tl-toggle"]');
+        prevBtn?.setAttribute("aria-expanded", "false");
+        prevBtn?.removeAttribute("aria-controls");
+        const prevChev = prevBtn?.querySelector(".tl-chev");
+        if (prevChev) prevChev.textContent = "▸";
+        prevExpanded.querySelector(".tl-detail")?.remove();
+      }
+
+      if (wasExpanded) {
+        state.timelineExpandedKey = null;
+        if (itemEl) {
+          itemEl.classList.remove("expanded");
+          target.setAttribute("aria-expanded", "false");
+          target.removeAttribute("aria-controls");
+          const chev = target.querySelector(".tl-chev");
+          if (chev) chev.textContent = "▸";
+          itemEl.querySelector(".tl-detail")?.remove();
+        }
+      } else {
+        state.timelineExpandedKey = null;
+        const detail = selectedDetail();
+        const tl = detail?.collectors?.find((c) => c.id === "timeline");
+        if (itemEl && detail && tl) {
+          const ctx = computeTimelineContext(tl.data, detail);
+          const ev = ctx.allEvents.find((item) => item.order === order);
+          if (ev) {
+            state.timelineExpandedKey = key;
+            itemEl.classList.add("expanded");
+            target.setAttribute("aria-expanded", "true");
+            target.setAttribute("aria-controls", `tl-detail-${ev.order}`);
+            const chev = target.querySelector(".tl-chev");
+            if (chev) chev.textContent = "▾";
+            itemEl.querySelector(".tl-detail")?.remove();
+            const tpl = document.createElement("div");
+            tpl.innerHTML = renderTimelineDetail(ev, ctx, detail);
+            const detailNode = tpl.firstElementChild;
+            if (detailNode) itemEl.appendChild(detailNode);
+          }
+        }
+      }
+      return;
+    }
+    if (action === "tl-copy-sql") {
+      const order = Number(target.getAttribute("data-tl-order"));
+      const detail = selectedDetail();
+      const tl = detail?.collectors?.find((c) => c.id === "timeline");
+      const events = normalizeTimelineEvents(tl?.data, detail);
+      const ev = events.find((item) => item.order === order);
+      const resolvedSql = ev ? resolveTimelineQuery(ev, detail).sql : "";
+      if (resolvedSql) {
+        try {
+          await copyText(String(resolvedSql));
+          target.textContent = "Copied";
+        } catch {
+          target.textContent = "Failed";
+        }
+        const prevTimer = copyTimers.get(target);
+        if (prevTimer) clearTimeout(prevTimer);
+        copyTimers.set(
+          target,
+          setTimeout(() => {
+            target.textContent = "Copy SQL";
+          }, 1200),
+        );
+      }
+      return;
+    }
+    if (action === "tl-jump-query") {
+      const qIdx = target.getAttribute("data-q-idx");
+      const parsedIdx = qIdx !== null ? Number(qIdx) : Number.NaN;
+      state.queryFilter = "";
+      state.duplicatesOnly = false;
+      state.nPlusOneOnly = false;
+      state.ensureQueryIdx = Number.isInteger(parsedIdx) && parsedIdx >= 0 ? parsedIdx : null;
+      state.tab = "queries";
+      storage.set(STORAGE.tab, state.tab);
+      state.lastPanelKey = "";
+      render();
+      if (qIdx !== null) {
+        const sel = `[data-q-idx="${CSS.escape(qIdx)}"]`;
+        const row =
+          el.panel.querySelector(`.q-row${sel}`) || el.panel.querySelector(`.q-run${sel}`);
+        if (row) {
+          row.scrollIntoView({ block: "center" });
+          row.focus({ preventScroll: true });
+          row.classList.add("q-highlight");
+          setTimeout(() => row.classList.remove("q-highlight"), 1600);
+        }
+      }
+      state.ensureQueryIdx = null;
+      return;
+    }
     if (action === "clear") {
       state.clearSeq += 1;
       try {
@@ -1297,10 +2340,18 @@
         state.selectedId = null;
         state.pinned = false;
         state.listError = null;
+        state.queryFilter = "";
+        state.messageFilter = "";
+        state.duplicatesOnly = false;
+        state.ensureQueryIdx = null;
+        state.timelineFilter = "all";
+        state.timelineSort = "order";
+        state.timelineExpandedKey = null;
         state.lastTabsHtml = "";
         state.lastPillsHtml = "";
         state.lastSelectHtml = "";
         state.lastPanelKey = "";
+        state.lastPanelDetailId = null;
         render();
       } catch (err) {
         console.error("[laravel-rust-lens] Failed to clear requests:", err);
@@ -1332,9 +2383,14 @@
         } catch {
           target.textContent = "Failed";
         }
-        setTimeout(() => {
-          target.textContent = "Copy";
-        }, 1200);
+        const prevTimer = copyTimers.get(target);
+        if (prevTimer) clearTimeout(prevTimer);
+        copyTimers.set(
+          target,
+          setTimeout(() => {
+            target.textContent = "Copy";
+          }, 1200),
+        );
       }
     }
   });

@@ -167,11 +167,11 @@ const repeat = (sqlText, n, options = (i) => ({ values: [String(i)] })) =>
   Array.from({ length: n }, (_, i) => q(sqlText, options(i)));
 
 const count = (html, re) => (html.match(re) || []).length;
-const runs = (html) => count(html, /class="q-run"/g);
+const runs = (html) => count(html, /class="q-run"[ >]/g);
 const cards = (html) => count(html, /class="q-group( dup)?( open)?"/g);
 const n1Cards = (html) => count(html, /class="q-group( open)?"/g);
 const dupCards = (html) => count(html, /class="q-group dup( open)?"/g);
-const plainRows = (html) => count(html, /class="q-row"/g);
+const plainRows = (html) => count(html, /class="q-row( q-dup)?"[ >]/g);
 const groupId = (html) => html.match(/data-group="([^"]*)"/)?.[1];
 
 test("SQL repeated >= 3 times with varying bindings is an N+1 card; pairs stay plain rows", async () => {

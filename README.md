@@ -12,7 +12,7 @@ When enabled in local development, `laravel-rust-lens` injects a collapsible too
 - **Route & Inertia** — Shows method, status, matched route, handler, parameters, and active Inertia component.
 - **Request & Response** — Inspects headers with automatic redaction for cookies, tokens, and secrets.
 - **Messages** — Automatically intercepts `laravel-rust`'s `tracing` logging pipeline (`tracing::info!`, `warn!`, `error!`, `debug!`, `log`-bridged records, reported errors, and `laravel::context` values).
-- **Timeline** — Tracks total request time, SQL time, and custom timed spans with `measure()`.
+- **Timeline** — Chronological waterfall plotting SQL queries in execution order (with offsets, gaps, bindings, duplicate/N+1/parallel/slow indicators, and jump-to-Queries), nested `measure()` spans, and message markers against a request overview bar.
 - **Live Updates** — Automatically refreshes on Inertia, HTMX, `fetch`, and XHR requests, with a request history picker and Pin toggle.
 
 When disabled (default outside `local`), Lens registers nothing and adds zero runtime overhead.
@@ -83,7 +83,8 @@ let users = laravel_rust_lens::measure("load_users", async {
 | --- | --- | --- |
 | `LENS_ENABLED` | `APP_DEBUG && APP_ENV == "local"` | Explicitly enable or disable Lens |
 | `LENS_MAX_REQUESTS` | `50` | Recent requests kept in memory |
-| `LENS_MAX_ENTRIES_PER_REQUEST` | `500` | Max queries, messages, spans, or entries per request |
+| `LENS_MAX_ENTRIES_PER_REQUEST` | `500` | Maximum queries, messages, spans, or entries stored per request before truncation |
+| `LENS_MAX_INSPECT_BYTES` | `2097152` | Maximum HTML response body size (bytes) inspected for toolbar injection |
 | `LENS_COLLECT_API` | `true` | Profile `api` routes in addition to `web` |
 | `LENS_CAPTURE_LOGS` | `true` | Automatically intercept `laravel-rust` `tracing` logs into Messages |
 | `LENS_LOG_LEVEL` | *(inherits `RUST_LOG` / `LOG_LEVEL`)* | Override `tracing` level/filter captured by Lens (e.g. `debug`, `info,app=debug`) |

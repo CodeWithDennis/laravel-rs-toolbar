@@ -3,8 +3,8 @@
 //!
 //! `laravel-rust-lens` injects a collapsible, Shadow-DOM-isolated developer toolbar
 //! into local HTML pages and records SQL queries (with the `database` feature), route metadata,
-//! Inertia components, redacted request/response headers, messages, timing spans, and custom
-//! [`Collector`] tabs.
+//! Inertia components, redacted request/response headers, messages, a chronological request
+//! waterfall timeline, and custom [`Collector`] tabs.
 //!
 //! # Quick start
 //!

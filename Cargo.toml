@@ -8,7 +8,15 @@ description = "Extensible developer inspector toolbar for laravel-rust applicati
 repository = "https://github.com/CodeWithDennis/laravel-rust-lens"
 keywords = ["laravel", "lens", "profiler", "devtools", "web"]
 categories = ["development-tools::debugging", "web-programming"]
-include = ["Cargo.toml", "LICENSE", "README.md", "src/**", "resources/**", "tests/**"]
+include = [
+  "Cargo.toml",
+  "LICENSE",
+  "README.md",
+  "src/**",
+  "resources/**",
+  "tests/lens.rs",
+  "tests/logging_integration.rs",
+]
 
 [package.metadata.docs.rs]
 features = ["database-sqlite"]
