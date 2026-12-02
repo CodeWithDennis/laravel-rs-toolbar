@@ -1,21 +1,29 @@
+use std::path::PathBuf;
+
 use laravel::config::{Config, Env};
 
 const DEFAULT_MAX_REQUESTS: usize = 50;
 const DEFAULT_MAX_ENTRIES_PER_REQUEST: usize = 500;
 const DEFAULT_MAX_INSPECT_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_ROUTE_PREFIX: &str = "/_lens";
+pub(crate) const DEFAULT_SLOW_QUERY_MS: f64 = 50.0;
 
 /// Configuration section for `laravel-rust-lens`.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
+#[allow(clippy::struct_excessive_bools)]
 pub struct LensConfig {
     /// Explicit override from `LENS_ENABLED`; `None` defaults to `APP_DEBUG && APP_ENV == local`.
     pub enabled: Option<bool>,
-    /// Maximum number of recent requests kept in memory.
+    /// Maximum number of recent requests kept in memory (and retained on disk when
+    /// `persist_dir` is configured).
     pub max_requests: usize,
-    /// Maximum queries, messages, spans, or custom entries stored per request.
+    /// Maximum entries stored per telemetry category per request (SQL queries, logged messages,
+    /// custom `measure` spans, `tracing` spans, exceptions, cache events, outbound HTTP calls,
+    /// mail/SMS messages, rendered views, or custom collector entries).
     pub max_entries_per_request: usize,
-    /// Maximum response body size (bytes) eligible for HTML injection or Inertia inspection.
+    /// Maximum response body size (bytes) eligible for HTML injection, Inertia inspection, or
+    /// JSON response preview capture.
     pub max_inspect_bytes: usize,
     /// Whether requests in the `api` middleware group are also profiled.
     pub collect_api: bool,
@@ -33,6 +41,26 @@ pub struct LensConfig {
     pub route_prefix: String,
     /// Host extracted from `APP_URL`, allowed by the default Host check.
     pub app_host: Option<String>,
+    /// Query duration threshold in milliseconds at or above which (`>=`) a query is flagged as
+    /// slow (`LENS_SLOW_QUERY_MS`, default `50.0`).
+    pub slow_query_ms: f64,
+    /// Optional IDE identifier (`"cursor"`, `"vscode"`, `"vscode-insiders"`, `"zed"`,
+    /// `"rustrover"`, `"phpstorm"`, `"idea"`, `"sublime"`, `"windsurf"`) or custom URL template
+    /// (such as `"vscode://file/{file}:{line}"`) used to build source links (`LENS_EDITOR`).
+    pub editor: Option<String>,
+    /// Base filesystem path prepended to relative source file paths when generating IDE links
+    /// (`LENS_EDITOR_BASE_PATH`). When unset and `editor` is configured, defaults to the
+    /// current working directory.
+    pub editor_base_path: Option<String>,
+    /// Whether `LensLogLayer` automatically captures `tracing` spans into the Timeline
+    /// (`LENS_CAPTURE_SPANS`, default `true`).
+    pub capture_spans: bool,
+    /// Optional directory where Lens persists recent request profiles as JSON files across
+    /// server restarts (`LENS_PERSIST_DIR`).
+    pub persist_dir: Option<PathBuf>,
+    /// Whether the local-only `POST /_lens/explain` endpoint is enabled
+    /// (`LENS_EXPLAIN_ENABLED`, default `true`).
+    pub explain_enabled: bool,
 }
 
 impl LensConfig {
@@ -51,10 +79,7 @@ impl LensConfig {
             .unwrap_or(DEFAULT_MAX_INSPECT_BYTES);
         let collect_api = env.get("LENS_COLLECT_API").unwrap_or(true);
         let capture_logs = env.get("LENS_CAPTURE_LOGS").unwrap_or(true);
-        let log_level = env
-            .get::<String>("LENS_LOG_LEVEL")
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty());
+        let log_level = parse_trimmed(env, "LENS_LOG_LEVEL");
         let skip_paths = parse_csv(env, "LENS_SKIP_PATHS")
             .into_iter()
             .filter_map(|p| normalize_path(&p))
@@ -72,6 +97,22 @@ impl LensConfig {
             .get::<String>("APP_URL")
             .as_deref()
             .and_then(extract_url_host);
+        let slow_query_ms = env
+            .get::<String>("LENS_SLOW_QUERY_MS")
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .unwrap_or(DEFAULT_SLOW_QUERY_MS);
+        let editor = parse_trimmed(env, "LENS_EDITOR");
+        let editor_base_path = parse_trimmed(env, "LENS_EDITOR_BASE_PATH").or_else(|| {
+            editor.as_ref().and_then(|_| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|path| path.into_os_string().into_string().ok())
+            })
+        });
+        let capture_spans = env.get("LENS_CAPTURE_SPANS").unwrap_or(true);
+        let persist_dir = parse_trimmed(env, "LENS_PERSIST_DIR").map(PathBuf::from);
+        let explain_enabled = env.get("LENS_EXPLAIN_ENABLED").unwrap_or(true);
 
         Self {
             enabled,
@@ -85,6 +126,12 @@ impl LensConfig {
             redacted_headers,
             route_prefix,
             app_host,
+            slow_query_ms,
+            editor,
+            editor_base_path,
+            capture_spans,
+            persist_dir,
+            explain_enabled,
         }
     }
 
@@ -93,6 +140,12 @@ impl LensConfig {
         self.enabled
             .unwrap_or_else(|| config.app.debug && config.app.env.is_local())
     }
+}
+
+fn parse_trimmed(env: &Env, key: &str) -> Option<String> {
+    env.get::<String>(key)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn parse_csv(env: &Env, key: &str) -> Vec<String> {
@@ -123,6 +176,7 @@ fn is_valid_route_prefix(prefix: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
         && !prefix.contains("//")
+        && prefix.split('/').all(|seg| !matches!(seg, "." | ".."))
 }
 
 fn normalize_route_prefix(raw: &str) -> String {
@@ -139,6 +193,10 @@ pub(crate) fn extract_url_host(url: &str) -> Option<String> {
     strip_port(host_port).map(str::to_ascii_lowercase)
 }
 
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
 pub(crate) fn strip_port(host_header: &str) -> Option<&str> {
     let trimmed = host_header.trim();
     if trimmed.is_empty() {
@@ -146,9 +204,27 @@ pub(crate) fn strip_port(host_header: &str) -> Option<&str> {
     }
     if let Some(rest) = trimmed.strip_prefix('[') {
         let end = rest.find(']')?;
-        return Some(&rest[..end]);
+        let host = &rest[..end];
+        if host.is_empty() || host.bytes().any(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
+        let suffix = &rest[end + 1..];
+        if suffix.is_empty() {
+            return Some(host);
+        }
+        let port = suffix.strip_prefix(':')?;
+        return is_valid_port(port).then_some(host);
     }
-    Some(trimmed.split(':').next().unwrap_or(trimmed))
+    if trimmed.contains(']') || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    if let Some((host, port)) = trimmed.split_once(':') {
+        if host.is_empty() || !is_valid_port(port) {
+            return None;
+        }
+        return Some(host);
+    }
+    Some(trimmed)
 }
 
 #[cfg(test)]
@@ -166,16 +242,52 @@ mod tests {
             Some("app.test")
         );
         assert_eq!(strip_port("[::1]:8000"), Some("::1"));
+        assert_eq!(strip_port("[::1]"), Some("::1"));
+        assert_eq!(strip_port("[::1]:65535"), Some("::1"));
         assert_eq!(strip_port("localhost:3000"), Some("localhost"));
+        assert_eq!(strip_port("localhost"), Some("localhost"));
+
+        for invalid in [
+            "",
+            "   ",
+            ":8000",
+            "[]",
+            "[]:8000",
+            "[::1",
+            "[::1]evil",
+            "[::1]:",
+            "[::1]:abc",
+            "[::1]:+80",
+            "[::1]:-1",
+            "[::1]:65536",
+            "localhost:",
+            "localhost:abc",
+            "localhost:+80",
+            "localhost:-1",
+            "localhost:99999",
+            "a:b:c",
+            "bad]host",
+        ] {
+            assert_eq!(
+                strip_port(invalid),
+                None,
+                "expected strip_port({invalid:?}) to return None"
+            );
+        }
     }
 
     #[test]
     fn normalizes_and_validates_route_prefix_and_skip_paths() {
         assert_eq!(normalize_route_prefix("lens/"), "/lens");
         assert_eq!(normalize_route_prefix("/_bar///"), "/_bar");
+        assert_eq!(normalize_route_prefix("/lens.v1"), "/lens.v1");
         assert_eq!(normalize_route_prefix("   "), "/_lens");
         assert_eq!(normalize_route_prefix(r#"/bad"prefix"#), "/_lens");
         assert_eq!(normalize_route_prefix("/{id}/bar"), "/_lens");
+        assert_eq!(normalize_route_prefix("/../admin"), "/_lens");
+        assert_eq!(normalize_route_prefix("/./lens"), "/_lens");
+        assert_eq!(normalize_route_prefix("/lens/.."), "/_lens");
+        assert_eq!(normalize_route_prefix("/."), "/_lens");
         assert_eq!(normalize_path("metrics/").as_deref(), Some("/metrics"));
     }
 
@@ -200,5 +312,124 @@ mod tests {
         let mut blank_env = Env::default();
         blank_env.set(vec![("LENS_LOG_LEVEL".to_owned(), "   ".to_owned())]);
         assert_eq!(LensConfig::from_env(&blank_env).log_level, None);
+    }
+
+    #[test]
+    fn defaults_for_extended_settings() {
+        let cfg = LensConfig::from_env(&Env::default());
+        assert_eq!(cfg.slow_query_ms.to_bits(), DEFAULT_SLOW_QUERY_MS.to_bits());
+        assert_eq!(cfg.editor, None);
+        assert_eq!(cfg.editor_base_path, None);
+        assert!(cfg.capture_spans);
+        assert_eq!(cfg.persist_dir, None);
+        assert!(cfg.explain_enabled);
+    }
+
+    #[test]
+    fn parses_slow_query_threshold_from_env() {
+        let mut valid = Env::default();
+        valid.set(vec![(
+            "LENS_SLOW_QUERY_MS".to_owned(),
+            "  12.5 ".to_owned(),
+        )]);
+        assert_eq!(
+            LensConfig::from_env(&valid).slow_query_ms.to_bits(),
+            12.5_f64.to_bits()
+        );
+
+        let mut zero = Env::default();
+        zero.set(vec![("LENS_SLOW_QUERY_MS".to_owned(), "0".to_owned())]);
+        assert_eq!(
+            LensConfig::from_env(&zero).slow_query_ms.to_bits(),
+            0.0_f64.to_bits()
+        );
+
+        for invalid in [
+            "-1", "-0.01", "NaN", "inf", "-inf", "infinity", "abc", "   ",
+        ] {
+            let mut env = Env::default();
+            env.set(vec![("LENS_SLOW_QUERY_MS".to_owned(), invalid.to_owned())]);
+            assert_eq!(
+                LensConfig::from_env(&env).slow_query_ms.to_bits(),
+                DEFAULT_SLOW_QUERY_MS.to_bits(),
+                "expected default for invalid LENS_SLOW_QUERY_MS={invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_editor_and_auto_detects_base_path() {
+        let expected_cwd = std::env::current_dir()
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok());
+
+        let mut editor_only = Env::default();
+        editor_only.set(vec![("LENS_EDITOR".to_owned(), "  cursor  ".to_owned())]);
+        let cfg = LensConfig::from_env(&editor_only);
+        assert_eq!(cfg.editor.as_deref(), Some("cursor"));
+        assert_eq!(cfg.editor_base_path, expected_cwd);
+
+        let mut blank_base = Env::default();
+        blank_base.set(vec![
+            ("LENS_EDITOR".to_owned(), "vscode".to_owned()),
+            ("LENS_EDITOR_BASE_PATH".to_owned(), "   ".to_owned()),
+        ]);
+        let cfg = LensConfig::from_env(&blank_base);
+        assert_eq!(cfg.editor.as_deref(), Some("vscode"));
+        assert_eq!(cfg.editor_base_path, expected_cwd);
+
+        let mut explicit = Env::default();
+        explicit.set(vec![
+            (
+                "LENS_EDITOR".to_owned(),
+                "  vscode://file/{file}:{line}  ".to_owned(),
+            ),
+            (
+                "LENS_EDITOR_BASE_PATH".to_owned(),
+                "  /workspace/app  ".to_owned(),
+            ),
+        ]);
+        let cfg = LensConfig::from_env(&explicit);
+        assert_eq!(cfg.editor.as_deref(), Some("vscode://file/{file}:{line}"));
+        assert_eq!(cfg.editor_base_path.as_deref(), Some("/workspace/app"));
+
+        let mut blank_editor = Env::default();
+        blank_editor.set(vec![("LENS_EDITOR".to_owned(), "   ".to_owned())]);
+        let cfg = LensConfig::from_env(&blank_editor);
+        assert_eq!(cfg.editor, None);
+        assert_eq!(cfg.editor_base_path, None);
+
+        let mut base_without_editor = Env::default();
+        base_without_editor.set(vec![(
+            "LENS_EDITOR_BASE_PATH".to_owned(),
+            "/custom/root".to_owned(),
+        )]);
+        let cfg = LensConfig::from_env(&base_without_editor);
+        assert_eq!(cfg.editor, None);
+        assert_eq!(cfg.editor_base_path.as_deref(), Some("/custom/root"));
+    }
+
+    #[test]
+    fn parses_spans_persist_dir_and_explain_settings_from_env() {
+        let mut custom = Env::default();
+        custom.set(vec![
+            ("LENS_CAPTURE_SPANS".to_owned(), "false".to_owned()),
+            (
+                "LENS_PERSIST_DIR".to_owned(),
+                "  /tmp/lens-profiles  ".to_owned(),
+            ),
+            ("LENS_EXPLAIN_ENABLED".to_owned(), "false".to_owned()),
+        ]);
+        let cfg = LensConfig::from_env(&custom);
+        assert!(!cfg.capture_spans);
+        assert_eq!(cfg.persist_dir, Some(PathBuf::from("/tmp/lens-profiles")));
+        assert!(!cfg.explain_enabled);
+
+        let mut blank_persist = Env::default();
+        blank_persist.set(vec![("LENS_PERSIST_DIR".to_owned(), "   ".to_owned())]);
+        let cfg = LensConfig::from_env(&blank_persist);
+        assert_eq!(cfg.persist_dir, None);
+        assert!(cfg.capture_spans);
+        assert!(cfg.explain_enabled);
     }
 }

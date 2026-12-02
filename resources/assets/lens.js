@@ -9,10 +9,39 @@
     return;
   }
 
+  function isSameOriginUrl(url) {
+    const raw =
+      typeof URL !== "undefined" && url instanceof URL
+        ? url.href
+        : typeof url === "string"
+          ? url.trim()
+          : "";
+    if (!raw) return false;
+    if (typeof URL === "undefined" || !window.location?.href) {
+      return raw.startsWith("/") && !raw.startsWith("//");
+    }
+    try {
+      const parsed = new URL(raw, window.location.href);
+      return parsed.origin === window.location.origin;
+    } catch {
+      return false;
+    }
+  }
+
   const scriptEl =
     document.currentScript || document.querySelector("script[data-laravel-rust-lens]");
-  const endpoint = (scriptEl?.getAttribute("data-endpoint") || "/_lens").replace(/\/+$/, "");
+  const rawEndpoint = (scriptEl?.getAttribute("data-endpoint") || "/_lens").replace(/\/+$/, "");
+  const endpoint =
+    /^\/[A-Za-z0-9._/-]*$/.test(rawEndpoint) &&
+    !rawEndpoint.startsWith("//") &&
+    !rawEndpoint.includes("/..") &&
+    isSameOriginUrl(rawEndpoint)
+      ? rawEndpoint
+      : "/_lens";
   const scriptNonce = scriptEl?.nonce || scriptEl?.getAttribute("nonce") || "";
+  const styleNonce = scriptEl?.getAttribute("data-style-nonce") || scriptNonce;
+  scriptEl?.removeAttribute("data-style-nonce");
+  const textEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
 
   const storage = {
     get(key) {
@@ -34,30 +63,46 @@
     minimized: "laravel_rust_lens_minimized",
     tab: "laravel_rust_lens_tab",
     height: "laravel_rust_lens_height",
+    sqlPretty: "laravel_rust_lens_sql_pretty",
   };
 
   const MAX_RENDERED_QUERIES = 500;
   const MAX_RENDERED_MESSAGES = 500;
   const MAX_RENDERED_TIMELINE_EVENTS = 500;
+  const MAX_RENDERED_ROUTES = 300;
+  const MAX_RENDERED_CACHE = 300;
+  const MAX_RENDERED_HTTP = 300;
+  const MAX_HIGHLIGHT_SQL_LEN = 20_000;
   const MAX_CLIENT_SUMMARIES = 200;
   const SLOW_QUERY_MS = 50;
   const N_PLUS_ONE_THRESHOLD = 3;
+  const OPTIONAL_TABS = new Set(["exceptions", "cache", "http_client", "mail", "context"]);
 
   const state = {
     open: storage.get(STORAGE.open) === "true",
     minimized: storage.get(STORAGE.minimized) === "true",
     tab: storage.get(STORAGE.tab) || "queries",
     height: clampHeight(Number(storage.get(STORAGE.height)) || 280),
+    sqlPretty: storage.get(STORAGE.sqlPretty) === "true",
+    meta: null,
     summaries: [],
     details: new Map(),
-    inFlightDetails: new Set(),
+    inFlightDetails: new Map(),
+    explains: new Map(),
+    allRoutes: null,
+    showAllRoutes: false,
+    routesFilter: "",
     selectedId: null,
     pinned: false,
     dark: null,
     queryFilter: "",
     messageFilter: "",
+    cacheFilter: "",
+    historyFilter: "",
+    historyFilterOpen: false,
     duplicatesOnly: false,
     nPlusOneOnly: false,
+    slowOnly: false,
     expandedGroups: new Set(),
     ensureQueryIdx: null,
     timelineFilter: "all",
@@ -67,6 +112,7 @@
     listError: null,
     lastTabsHtml: "",
     lastPillsHtml: "",
+    lastEnvTooltip: "",
     lastSelectHtml: "",
     lastPanelKey: "",
     lastPanelDetailId: null,
@@ -82,9 +128,14 @@
   document.documentElement.appendChild(host);
   const shadow = host.attachShadow({ mode: "open" });
 
-  function clampHeight(px) {
+  function heightBounds() {
     const max = Math.max(120, Math.floor(window.innerHeight * 0.65));
     const min = Math.min(160, max);
+    return { min, max };
+  }
+
+  function clampHeight(px) {
+    const { min, max } = heightBounds();
     return Math.max(min, Math.min(max, px));
   }
 
@@ -114,7 +165,7 @@
 
   function formatMs(ms) {
     if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "0ms";
-    return ms < 1 ? `${Math.round(ms * 1000)}µs` : `${ms.toFixed(2)}ms`;
+    return ms * 1000 < 999.5 ? `${Math.round(ms * 1000)}µs` : `${ms.toFixed(2)}ms`;
   }
 
   function statusTone(status) {
@@ -136,15 +187,6 @@
     if (level === "warn") return "warn";
     if (level === "info") return "info";
     return "";
-  }
-
-  function isSameOriginUrl(url) {
-    try {
-      const parsed = new URL(String(url), window.location.href);
-      return parsed.origin === window.location.origin;
-    } catch {
-      return false;
-    }
   }
 
   function kvRows(entries, monoKey = false) {
@@ -178,6 +220,1088 @@
     if (typeof tsMs !== "number" || !Number.isFinite(tsMs)) return "";
     const d = new Date(tsMs);
     return d.toTimeString().slice(0, 8);
+  }
+
+  function parseNonNegativeMs(val) {
+    if (val === null || val === undefined || val === "") return null;
+    const num = Number(val);
+    return Number.isFinite(num) && num >= 0 ? num : null;
+  }
+
+  function slowThresholdMs(data) {
+    return (
+      parseNonNegativeMs(data?.slow_threshold_ms) ??
+      parseNonNegativeMs(state.meta?.slow_query_ms) ??
+      SLOW_QUERY_MS
+    );
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    if (n < 1024) return `${Math.round(n)} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatUptime(secs) {
+    const s = Math.max(0, Math.floor(Number(secs) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${rem}s`;
+    return `${rem}s`;
+  }
+
+  function isEmptyValue(val) {
+    if (val === null || val === undefined) return true;
+    if (typeof val === "string") return val.length === 0;
+    if (Array.isArray(val)) return val.length === 0;
+    if (typeof val === "object") return Object.keys(val).length === 0;
+    return false;
+  }
+
+  const SAFE_EDITOR_SCHEMES = [
+    "cursor://",
+    "vscode://",
+    "vscode-insiders://",
+    "zed://",
+    "rustrover://",
+    "phpstorm://",
+    "idea://",
+    "subl://",
+    "windsurf://",
+    "jetbrains://",
+  ];
+
+  const EDITOR_TEMPLATES = {
+    cursor: "cursor://file/{file}:{line}",
+    vscode: "vscode://file/{file}:{line}",
+    "vscode-insiders": "vscode-insiders://file/{file}:{line}",
+    zed: "zed://file/{file}:{line}",
+    rustrover: "rustrover://open?file={file}&line={line}",
+    phpstorm: "phpstorm://open?file={file}&line={line}",
+    idea: "idea://open?file={file}&line={line}",
+    sublime: "subl://open?url=file://{file}&line={line}",
+    windsurf: "windsurf://file/{file}:{line}",
+  };
+
+  function encodeEditorPath(path) {
+    return path
+      .split("/")
+      .map((seg, i) => (i === 0 && /^[a-zA-Z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+      .join("/");
+  }
+
+  function hasControlChars(str) {
+    for (let i = 0; i < str.length; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code < 32 || code === 127) return true;
+    }
+    return false;
+  }
+
+  function normalizeEditorPath(rawPath) {
+    const replaced = String(rawPath).replace(/\\/g, "/");
+    if (!replaced || hasControlChars(replaced)) return null;
+    const winDrive = replaced.match(/^([a-zA-Z]:)\/(.*)$/);
+    const leadingSlash = !winDrive && replaced.startsWith("/");
+    const body = winDrive ? winDrive[2] : replaced;
+    const rawSegs = body.split("/");
+    const cleanSegs = [];
+    for (const seg of rawSegs) {
+      if (!seg || seg === ".") continue;
+      if (seg === ".." || seg.startsWith("-")) return null;
+      cleanSegs.push(seg);
+    }
+    if (!cleanSegs.length) return null;
+    if (winDrive) return `${winDrive[1]}/${cleanSegs.join("/")}`;
+    return leadingSlash ? `/${cleanSegs.join("/")}` : cleanSegs.join("/");
+  }
+
+  function isSafeCustomEditorTemplate(template) {
+    if (!template.includes("{file}") || /\s/.test(template)) return false;
+    const lower = template.toLowerCase();
+    const scheme = SAFE_EDITOR_SCHEMES.find((s) => lower.startsWith(s));
+    if (!scheme) return false;
+    const rest = lower.slice(scheme.length);
+    if (rest.includes("..") || rest.includes("@")) return false;
+    if (rest.startsWith("file/") || rest.startsWith("open?") || rest.startsWith("?file=")) {
+      return true;
+    }
+    if (scheme === "jetbrains://") {
+      return /^[a-z0-9_-]+\/(?:open|navigate\/reference)\?/.test(rest);
+    }
+    return false;
+  }
+
+  function buildEditorHref(loc) {
+    const rawEditor = typeof state.meta?.editor === "string" ? state.meta.editor.trim() : "";
+    if (!rawEditor || !loc) return null;
+
+    const text = String(loc).trim();
+    if (!text || hasControlChars(rawEditor) || hasControlChars(text)) return null;
+
+    const m = text.match(/^(.*?):(\d+)(?::(\d+))?$/);
+    const rawFile = (m ? m[1] : text).replace(/\\/g, "/");
+    const line = m ? m[2] : "1";
+    const col = m?.[3] || "";
+
+    let file = normalizeEditorPath(rawFile);
+    if (!file) return null;
+
+    const isAbsolute = file.startsWith("/") || /^[a-zA-Z]:\//.test(file);
+    const rawBase =
+      typeof state.meta?.editor_base_path === "string" ? state.meta.editor_base_path.trim() : "";
+    if (rawBase) {
+      const base = normalizeEditorPath(rawBase);
+      if (!base) return null;
+      if (!isAbsolute) {
+        file = normalizeEditorPath(`${base}/${file}`);
+        if (!file) return null;
+      }
+      if (!file.startsWith(`${base}/`)) return null;
+    }
+
+    const lowerEditor = rawEditor.toLowerCase();
+    let template = Object.hasOwn(EDITOR_TEMPLATES, lowerEditor)
+      ? EDITOR_TEMPLATES[lowerEditor]
+      : null;
+    if (!template) {
+      if (!isSafeCustomEditorTemplate(rawEditor)) return null;
+      template = rawEditor;
+    }
+
+    const fileIdx = template.indexOf("{file}");
+    const qIdx = template.indexOf("?");
+    const inQuery = qIdx !== -1 && fileIdx > qIdx;
+    const isFileUri = template.slice(0, fileIdx).toLowerCase().endsWith("file://");
+    const encodedFile = inQuery && !isFileUri ? encodeURIComponent(file) : encodeEditorPath(file);
+    const normalizedFile =
+      (!inQuery || isFileUri) && !encodedFile.startsWith("/") && /^[a-zA-Z]:\//.test(encodedFile)
+        ? `/${encodedFile}`
+        : encodedFile;
+
+    let href = template
+      .replaceAll("{file}", normalizedFile)
+      .replaceAll("{line}", encodeURIComponent(line))
+      .replaceAll("{col}", encodeURIComponent(col || "1"));
+
+    if (
+      col &&
+      !template.includes("{col}") &&
+      (lowerEditor === "cursor" ||
+        lowerEditor === "vscode" ||
+        lowerEditor === "vscode-insiders" ||
+        lowerEditor === "zed" ||
+        lowerEditor === "windsurf")
+    ) {
+      href += `:${encodeURIComponent(col)}`;
+    }
+
+    // Collapse redundant slashes after ://file/ (e.g. cursor://file//srv/app -> cursor://file/srv/app)
+    href = href.replace(/:\/\/file\/\/+/, "://file/");
+
+    if (hasControlChars(href)) return null;
+    const lowerHref = href.toLowerCase();
+    if (!SAFE_EDITOR_SCHEMES.some((scheme) => lowerHref.startsWith(scheme))) return null;
+    return href;
+  }
+
+  function renderLocation(loc) {
+    if (!loc) return "";
+    const text = String(loc);
+    const href = buildEditorHref(text);
+    if (!href) return esc(text);
+    return `<a class="loc-link mono" href="${esc(href)}" title="Open in editor">${esc(text)}</a>`;
+  }
+
+  const SQL_KEYWORDS = new Set([
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "IS",
+    "NULL",
+    "AS",
+    "ON",
+    "JOIN",
+    "LEFT",
+    "RIGHT",
+    "INNER",
+    "OUTER",
+    "CROSS",
+    "FULL",
+    "NATURAL",
+    "USING",
+    "GROUP",
+    "BY",
+    "ORDER",
+    "ASC",
+    "DESC",
+    "NULLS",
+    "FIRST",
+    "LAST",
+    "LIMIT",
+    "OFFSET",
+    "FETCH",
+    "NEXT",
+    "ONLY",
+    "HAVING",
+    "UNION",
+    "ALL",
+    "DISTINCT",
+    "INTERSECT",
+    "EXCEPT",
+    "INSERT",
+    "INTO",
+    "VALUES",
+    "UPDATE",
+    "SET",
+    "DELETE",
+    "REPLACE",
+    "RETURNING",
+    "CONFLICT",
+    "DO",
+    "NOTHING",
+    "WITH",
+    "RECURSIVE",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "EXISTS",
+    "BETWEEN",
+    "LIKE",
+    "ILIKE",
+    "SIMILAR",
+    "TO",
+    "TRUE",
+    "FALSE",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "RELEASE",
+    "TRANSACTION",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "TABLE",
+    "INDEX",
+    "VIEW",
+    "PRIMARY",
+    "KEY",
+    "FOREIGN",
+    "REFERENCES",
+    "DEFAULT",
+    "CASCADE",
+    "PRAGMA",
+    "EXPLAIN",
+    "QUERY",
+    "PLAN",
+    "COUNT",
+    "SUM",
+    "AVG",
+    "MIN",
+    "MAX",
+    "COALESCE",
+    "CAST",
+    "OVER",
+    "PARTITION",
+    "WINDOW",
+    "FILTER",
+    "LATERAL",
+    "FOR",
+    "SHARE",
+    "NOWAIT",
+    "SKIP",
+    "LOCKED",
+  ]);
+
+  function normalizeSqlDriver(driver) {
+    const d = String(driver || "")
+      .trim()
+      .toLowerCase();
+    if (d === "mysql" || d === "mariadb" || d.includes("mysql") || d.includes("mariadb")) {
+      return "mysql";
+    }
+    if (d === "postgres" || d === "postgresql" || d === "pg" || d.includes("postgres")) {
+      return "postgres";
+    }
+    if (d === "sqlite" || d === "sqlite3" || d.includes("sqlite")) {
+      return "sqlite";
+    }
+    return d;
+  }
+
+  function isSqlDollarIdentStart(ch) {
+    if (!ch) return false;
+    return ch.charCodeAt(0) >= 0x80 || /[a-zA-Z_]/.test(ch);
+  }
+
+  function isSqlDollarIdentPart(ch) {
+    if (!ch) return false;
+    return ch.charCodeAt(0) >= 0x80 || /[a-zA-Z0-9_]/.test(ch);
+  }
+
+  function readSqlDollarTag(str, pos) {
+    if (str[pos] !== "$") return null;
+    if (str[pos + 1] === "$") return "$$";
+    if (!isSqlDollarIdentStart(str[pos + 1])) return null;
+    let p = pos + 2;
+    while (p < str.length && isSqlDollarIdentPart(str[p])) p += 1;
+    return str[p] === "$" ? str.slice(pos, p + 1) : null;
+  }
+
+  // Unified dialect-aware SQL scanner shared by highlightSql, formatSqlPretty,
+  // interpolateSql, and isExplainableSelect.
+  function readSqlToken(sql, i, dialect) {
+    const len = sql.length;
+    const ch = sql[i];
+    const next = sql[i + 1];
+
+    // Block comment /* ... */ (Postgres supports nesting; MySQL and SQLite do not)
+    if (ch === "/" && next === "*") {
+      const allowNesting = dialect !== "mysql" && dialect !== "sqlite";
+      let j = i + 2;
+      let depth = 1;
+      while (j < len && depth > 0) {
+        if (allowNesting && sql[j] === "/" && sql[j + 1] === "*") {
+          depth += 1;
+          j += 2;
+        } else if (sql[j] === "*" && sql[j + 1] === "/") {
+          depth -= 1;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      return { type: "block_comment", end: j };
+    }
+
+    // Line comment: -- everywhere (on MySQL only when followed by ASCII whitespace/control/EOF);
+    // # ONLY on MySQL/MariaDB (on Postgres # is an operator)
+    const isDashComment =
+      ch === "-" &&
+      next === "-" &&
+      (dialect !== "mysql" || i + 2 >= len || sql.charCodeAt(i + 2) <= 0x20);
+    if (isDashComment || (dialect === "mysql" && ch === "#")) {
+      let j = i + (ch === "-" ? 2 : 1);
+      while (j < len && sql[j] !== "\n" && sql[j] !== "\r") j += 1;
+      return { type: "line_comment", end: j };
+    }
+
+    // Postgres E'...' / e'...' backslash-escaped string literal
+    if (
+      dialect !== "mysql" &&
+      dialect !== "sqlite" &&
+      (ch === "E" || ch === "e") &&
+      next === "'" &&
+      (i === 0 || !/[a-zA-Z0-9_$]/.test(sql[i - 1]))
+    ) {
+      let j = i + 2;
+      while (j < len) {
+        if (sql[j] === "\\" && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (sql[j] === "'") {
+          j += 1;
+          if (sql[j] === "'") {
+            j += 1;
+            continue;
+          }
+          break;
+        }
+        j += 1;
+      }
+      return { type: "string", end: j };
+    }
+
+    // Single-quoted string literal (backslash escape ONLY on MySQL/MariaDB)
+    if (ch === "'") {
+      let j = i + 1;
+      const backslashEsc = dialect === "mysql";
+      while (j < len) {
+        if (backslashEsc && sql[j] === "\\" && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (sql[j] === "'") {
+          j += 1;
+          if (sql[j] === "'") {
+            j += 1;
+            continue;
+          }
+          break;
+        }
+        j += 1;
+      }
+      return { type: "string", end: j };
+    }
+
+    // Quoted identifiers ("..." or `...`); on MySQL, "..." may contain \" escapes
+    if (ch === '"' || ch === "`") {
+      let j = i + 1;
+      const backslashEsc = dialect === "mysql" && ch === '"';
+      while (j < len) {
+        if (backslashEsc && sql[j] === "\\" && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (sql[j] === ch) {
+          j += 1;
+          if (sql[j] === ch) {
+            j += 1;
+            continue;
+          }
+          break;
+        }
+        j += 1;
+      }
+      return { type: "ident", end: j };
+    }
+
+    // SQLite bracket-quoted identifiers ([col name])
+    if (dialect === "sqlite" && ch === "[") {
+      let j = i + 1;
+      while (j < len && sql[j] !== "]") j += 1;
+      if (j < len) j += 1;
+      return { type: "ident", end: j };
+    }
+
+    // Dollar-quoted string ($tag$...$tag$) or positional parameter ($1)
+    if (ch === "$") {
+      if (dialect !== "mysql") {
+        const tag = readSqlDollarTag(sql, i);
+        if (tag) {
+          const endIdx = sql.indexOf(tag, i + tag.length);
+          const j = endIdx === -1 ? len : endIdx + tag.length;
+          return { type: "string", end: j };
+        }
+      }
+      if (next && /\d/.test(next) && (i === 0 || !/[a-zA-Z0-9_$]/.test(sql[i - 1]))) {
+        let j = i + 1;
+        while (j < len && /\d/.test(sql[j])) j += 1;
+        return { type: "dollar_param", end: j };
+      }
+    }
+
+    // Postgres JSONB operators ?| and ?& must not be parsed as ? placeholders
+    if (ch === "?") {
+      if (next === "|" || next === "&") {
+        return { type: "op", end: i + 2 };
+      }
+      return { type: "qmark", end: i + 1 };
+    }
+
+    // Numeric literal (integers, decimals, scientific notation)
+    if (/\d/.test(ch) && (i === 0 || !/[a-zA-Z0-9_$]/.test(sql[i - 1]))) {
+      let j = i + 1;
+      while (j < len && /\d/.test(sql[j])) j += 1;
+      if (sql[j] === "." && /\d/.test(sql[j + 1] || "")) {
+        j += 1;
+        while (j < len && /\d/.test(sql[j])) j += 1;
+      }
+      if ((sql[j] === "e" || sql[j] === "E") && /^[+-]?\d/.test(sql.slice(j + 1, j + 3))) {
+        j += 1;
+        if (sql[j] === "+" || sql[j] === "-") j += 1;
+        while (j < len && /\d/.test(sql[j])) j += 1;
+      }
+      if (j === len || !/[a-zA-Z_$]/.test(sql[j])) {
+        return { type: "number", end: j };
+      }
+    }
+
+    // Word / identifier / SQL keyword
+    if (/[a-zA-Z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /[a-zA-Z0-9_$]/.test(sql[j])) j += 1;
+      return { type: "word", end: j };
+    }
+
+    // Whitespace run
+    if (/\s/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /\s/.test(sql[j])) j += 1;
+      return { type: "ws", end: j };
+    }
+
+    return { type: "other", end: i + 1 };
+  }
+
+  function highlightSql(rawSql, driver) {
+    const sql = String(rawSql ?? "");
+    if (sql.length > MAX_HIGHLIGHT_SQL_LEN) return esc(sql);
+
+    const dialect = normalizeSqlDriver(driver);
+    let out = "";
+    let plainStart = -1;
+    let i = 0;
+    const len = sql.length;
+
+    const flushPlain = (end) => {
+      if (plainStart !== -1) {
+        out += esc(sql.slice(plainStart, end));
+        plainStart = -1;
+      }
+    };
+
+    while (i < len) {
+      const tok = readSqlToken(sql, i, dialect);
+      let cls = "";
+      if (tok.type === "block_comment" || tok.type === "line_comment") cls = "sql-cmt";
+      else if (tok.type === "string") cls = "sql-str";
+      else if (tok.type === "dollar_param" || (tok.type === "qmark" && dialect !== "postgres")) {
+        cls = "sql-param";
+      } else if (tok.type === "number") cls = "sql-num";
+      else if (tok.type === "word" && SQL_KEYWORDS.has(sql.slice(i, tok.end).toUpperCase())) {
+        cls = "sql-kw";
+      }
+
+      if (cls) {
+        flushPlain(i);
+        out += `<span class="${cls}">${esc(sql.slice(i, tok.end))}</span>`;
+      } else if (plainStart === -1) {
+        plainStart = i;
+      }
+      i = tok.end;
+    }
+
+    flushPlain(len);
+    return out;
+  }
+
+  const SQL_PRETTY_CLAUSE_SPECS = [
+    "NATURAL LEFT OUTER JOIN",
+    "NATURAL RIGHT OUTER JOIN",
+    "NATURAL LEFT JOIN",
+    "NATURAL RIGHT JOIN",
+    "NATURAL INNER JOIN",
+    "NATURAL JOIN",
+    "LEFT OUTER JOIN",
+    "RIGHT OUTER JOIN",
+    "FULL OUTER JOIN",
+    "INNER JOIN",
+    "LEFT JOIN",
+    "RIGHT JOIN",
+    "FULL JOIN",
+    "CROSS JOIN",
+    "OUTER JOIN",
+    "UNION ALL",
+    "GROUP BY",
+    "ORDER BY",
+    "ON CONFLICT",
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "JOIN",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "UNION",
+    "SET",
+    "VALUES",
+    "RETURNING",
+  ].map((clause) => ({
+    clause,
+    isJoin: clause.includes("JOIN"),
+    parts: clause.split(" "),
+  }));
+
+  function formatSqlPretty(rawSql, driver) {
+    const sql = String(rawSql ?? "").trim();
+    if (!sql || sql.length > MAX_HIGHLIGHT_SQL_LEN) return sql;
+
+    const dialect = normalizeSqlDriver(driver);
+    let out = "";
+    let i = 0;
+    const len = sql.length;
+    let depth = 0;
+
+    while (i < len) {
+      const tok = readSqlToken(sql, i, dialect);
+
+      if (tok.type === "block_comment" || tok.type === "string" || tok.type === "ident") {
+        out += sql.slice(i, tok.end);
+        i = tok.end;
+        continue;
+      }
+
+      // Preserve trailing newline on line comments so the next token is never commented out
+      if (tok.type === "line_comment") {
+        out += sql.slice(i, tok.end);
+        if (sql[tok.end] === "\r" && sql[tok.end + 1] === "\n") {
+          out += "\n";
+          i = tok.end + 2;
+        } else if (sql[tok.end] === "\n") {
+          out += "\n";
+          i = tok.end + 1;
+        } else if (sql[tok.end] === "\r") {
+          out += "\n";
+          i = tok.end + 1;
+        } else {
+          i = tok.end;
+        }
+        continue;
+      }
+
+      if (tok.type === "other") {
+        const ch = sql[i];
+        if (ch === "(") depth += 1;
+        else if (ch === ")") depth = Math.max(0, depth - 1);
+        out += ch;
+        i = tok.end;
+        continue;
+      }
+
+      if (tok.type === "ws") {
+        if (out.length && !out.endsWith("\n") && !out.endsWith(" ")) out += " ";
+        i = tok.end;
+        continue;
+      }
+
+      // Top-level clause line breaks
+      if (depth === 0 && tok.type === "word" && !out.endsWith(".")) {
+        const firstWord = sql.slice(i, tok.end).toUpperCase();
+        let matchedSpec = null;
+        let matchedEnd = i;
+        for (const spec of SQL_PRETTY_CLAUSE_SPECS) {
+          if (spec.parts[0] !== firstWord) continue;
+          let p = tok.end;
+          let ok = true;
+          for (let k = 1; k < spec.parts.length; k += 1) {
+            if (p >= len) {
+              ok = false;
+              break;
+            }
+            const wsTok = readSqlToken(sql, p, dialect);
+            if (wsTok.type !== "ws") {
+              ok = false;
+              break;
+            }
+            p = wsTok.end;
+            if (p >= len) {
+              ok = false;
+              break;
+            }
+            const nextTok = readSqlToken(sql, p, dialect);
+            if (
+              nextTok.type !== "word" ||
+              sql.slice(p, nextTok.end).toUpperCase() !== spec.parts[k]
+            ) {
+              ok = false;
+              break;
+            }
+            p = nextTok.end;
+          }
+          if (ok) {
+            matchedSpec = spec;
+            matchedEnd = p;
+            break;
+          }
+        }
+        if (matchedSpec) {
+          const trimmed = out.trimEnd();
+          if (trimmed.length > 0) {
+            out = `${trimmed}\n${matchedSpec.isJoin ? "  " : ""}`;
+          }
+          out += sql.slice(i, matchedEnd).replace(/\s+/g, " ");
+          i = matchedEnd;
+          continue;
+        }
+      }
+
+      out += sql.slice(i, tok.end);
+      i = tok.end;
+    }
+
+    return out.trim();
+  }
+
+  const SQL_NUMBER_RE = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+
+  function unquoteRustDebugString(raw) {
+    if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) {
+      return raw;
+    }
+    let out = "";
+    const innerEnd = raw.length - 1;
+    let i = 1;
+    while (i < innerEnd) {
+      const ch = raw[i];
+      if (ch !== "\\" || i + 1 >= innerEnd) {
+        out += ch;
+        i += 1;
+        continue;
+      }
+      const escCh = raw[i + 1];
+      if (escCh === "n") {
+        out += "\n";
+        i += 2;
+      } else if (escCh === "r") {
+        out += "\r";
+        i += 2;
+      } else if (escCh === "t") {
+        out += "\t";
+        i += 2;
+      } else if (escCh === "\\") {
+        out += "\\";
+        i += 2;
+      } else if (escCh === '"') {
+        out += '"';
+        i += 2;
+      } else if (escCh === "'") {
+        out += "'";
+        i += 2;
+      } else if (escCh === "0") {
+        out += "\0";
+        i += 2;
+      } else if (escCh === "x" && i + 3 < innerEnd) {
+        const hex = raw.slice(i + 2, i + 4);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          out += String.fromCharCode(Number.parseInt(hex, 16));
+          i += 4;
+        } else {
+          out += escCh;
+          i += 2;
+        }
+      } else if (escCh === "u" && raw[i + 2] === "{") {
+        const closeBrace = raw.indexOf("}", i + 3);
+        if (closeBrace !== -1 && closeBrace < innerEnd) {
+          const hex = raw.slice(i + 3, closeBrace);
+          if (/^[0-9a-fA-F]{1,6}$/.test(hex)) {
+            const cp = Number.parseInt(hex, 16);
+            if (cp <= 0x10ffff) {
+              out += String.fromCodePoint(cp);
+              i = closeBrace + 1;
+              continue;
+            }
+          }
+        }
+        out += escCh;
+        i += 2;
+      } else {
+        out += escCh;
+        i += 2;
+      }
+    }
+    return out;
+  }
+
+  function quoteSqlStringLiteral(str, dialect) {
+    if (dialect === "mysql") {
+      const escaped = str
+        .replaceAll("\\", "\\\\")
+        .replaceAll("'", "''")
+        .replaceAll("\0", "\\0")
+        .replaceAll("\r", "\\r")
+        .replaceAll("\n", "\\n")
+        .replaceAll("\x1a", "\\Z");
+      return `'${escaped}'`;
+    }
+    return `'${str.replaceAll("'", "''")}'`;
+  }
+
+  function formatSqlBinding(binding, driver) {
+    if (!binding || binding.value === null || binding.value === undefined) {
+      return "NULL /* opaque */";
+    }
+    if (typeof binding.value === "number" && Number.isFinite(binding.value)) {
+      return String(binding.value);
+    }
+    if (typeof binding.value === "boolean") {
+      return binding.value ? "TRUE" : "FALSE";
+    }
+    let ty = String(binding.type_name || "").trim();
+    let raw = String(binding.value).trim();
+
+    if (!ty) {
+      if (raw === "None" || raw === "null") return "NULL";
+      if (raw === "true") return "TRUE";
+      if (raw === "false") return "FALSE";
+      if (SQL_NUMBER_RE.test(raw)) return raw;
+    }
+
+    // Strip leading & / &mut references
+    while (ty.startsWith("&mut ") || ty.startsWith("&")) {
+      ty = ty.startsWith("&mut ") ? ty.slice(5).trim() : ty.slice(1).trim();
+    }
+
+    const optMatch = ty.match(/^(?:core::option::|std::option::)?Option<(.+)>$/);
+    if (optMatch) {
+      if (raw === "None") return "NULL";
+      const someMatch = raw.match(/^Some\(([\s\S]*)\)$/);
+      if (someMatch) {
+        ty = optMatch[1].trim();
+        while (ty.startsWith("&mut ") || ty.startsWith("&")) {
+          ty = ty.startsWith("&mut ") ? ty.slice(5).trim() : ty.slice(1).trim();
+        }
+        raw = someMatch[1].trim();
+      }
+    }
+
+    const baseType = ty.split("::").pop() || ty;
+    if (
+      [
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "i128",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "u128",
+        "isize",
+        "usize",
+        "f32",
+        "f64",
+      ].includes(baseType)
+    ) {
+      if (SQL_NUMBER_RE.test(raw)) return raw;
+    }
+    if (baseType === "bool") {
+      if (raw === "true") return "TRUE";
+      if (raw === "false") return "FALSE";
+    }
+
+    const str = unquoteRustDebugString(raw);
+    return quoteSqlStringLiteral(str, normalizeSqlDriver(driver));
+  }
+
+  function hasSqlDollarParam(sql, dialect) {
+    let i = 0;
+    const len = sql.length;
+    while (i < len) {
+      const tok = readSqlToken(sql, i, dialect);
+      if (tok.type === "dollar_param") return true;
+      i = tok.end;
+    }
+    return false;
+  }
+
+  function interpolateSql(rawSql, bindings, driver) {
+    const sql = String(rawSql ?? "");
+    const list = Array.isArray(bindings) ? bindings : [];
+    if (!list.length) return sql;
+
+    const dialect = normalizeSqlDriver(driver);
+    const allowQuestionMark = dialect !== "postgres" && !hasSqlDollarParam(sql, dialect);
+
+    let out = "";
+    let i = 0;
+    let qPos = 0;
+    const len = sql.length;
+
+    const appendFormatted = (formatted) => {
+      if (
+        (out.endsWith("-") && formatted.startsWith("-")) ||
+        (out.endsWith("+") && formatted.startsWith("+"))
+      ) {
+        out += ` ${formatted}`;
+      } else {
+        out += formatted;
+      }
+    };
+
+    while (i < len) {
+      const tok = readSqlToken(sql, i, dialect);
+      if (tok.type === "dollar_param") {
+        const idx = Number(sql.slice(i + 1, tok.end)) - 1;
+        if (idx >= 0 && idx < list.length) {
+          appendFormatted(formatSqlBinding(list[idx], dialect));
+        } else {
+          out += sql.slice(i, tok.end);
+        }
+      } else if (tok.type === "qmark" && allowQuestionMark) {
+        if (qPos < list.length) {
+          appendFormatted(formatSqlBinding(list[qPos], dialect));
+          qPos += 1;
+        } else {
+          out += "?";
+        }
+      } else {
+        out += sql.slice(i, tok.end);
+      }
+      i = tok.end;
+    }
+
+    return out;
+  }
+
+  const EXPLAIN_FORBIDDEN_KEYWORDS = new Set([
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "CREATE",
+    "DROP",
+    "ALTER",
+    "TRUNCATE",
+    "GRANT",
+    "REVOKE",
+    "INTO",
+    "COPY",
+    "PRAGMA",
+    "VACUUM",
+    "ATTACH",
+    "DETACH",
+  ]);
+
+  function skipBalancedSqlParens(tokens, start) {
+    if (tokens[start]?.type !== "other" || tokens[start].text !== "(") return -1;
+    let depth = 0;
+    for (let idx = start; idx < tokens.length; idx += 1) {
+      if (tokens[idx].type === "other") {
+        if (tokens[idx].text === "(") depth += 1;
+        else if (tokens[idx].text === ")") {
+          depth -= 1;
+          if (depth === 0) return idx + 1;
+        }
+      }
+    }
+    return -1;
+  }
+
+  function isExplainableSelect(rawSql, driver) {
+    const sql = String(rawSql ?? "").trim();
+    if (!sql || sql.includes("… [truncated]")) return false;
+    const dialect = normalizeSqlDriver(driver);
+    const len = sql.length;
+    const tokens = [];
+    let seenSemi = false;
+    let parenBalance = 0;
+    let i = 0;
+
+    while (i < len) {
+      const tok = readSqlToken(sql, i, dialect);
+      if (tok.type === "ws" || tok.type === "block_comment" || tok.type === "line_comment") {
+        i = tok.end;
+        continue;
+      }
+      if (seenSemi) return false;
+      const text = sql.slice(i, tok.end);
+      if (tok.type === "other" && text === ";") {
+        seenSemi = true;
+        i = tok.end;
+        continue;
+      }
+      if (tok.type === "other") {
+        if (text === "(") parenBalance += 1;
+        else if (text === ")") {
+          parenBalance -= 1;
+          if (parenBalance < 0) return false;
+        }
+      }
+      tokens.push({
+        type: tok.type,
+        text,
+        upper: tok.type === "word" ? text.toUpperCase() : "",
+      });
+      i = tok.end;
+    }
+
+    if (parenBalance !== 0 || !tokens.length) return false;
+
+    const isWord = (idx, expected) =>
+      tokens[idx]?.type === "word" && tokens[idx].upper === expected;
+
+    for (let idx = 0; idx < tokens.length; idx += 1) {
+      if (tokens[idx].type !== "word") continue;
+      const word = tokens[idx].upper;
+      if (EXPLAIN_FORBIDDEN_KEYWORDS.has(word)) return false;
+      if (
+        word === "FOR" &&
+        (isWord(idx + 1, "UPDATE") ||
+          isWord(idx + 1, "SHARE") ||
+          (isWord(idx + 1, "NO") && isWord(idx + 2, "KEY") && isWord(idx + 3, "UPDATE")) ||
+          (isWord(idx + 1, "KEY") && isWord(idx + 2, "SHARE")))
+      ) {
+        return false;
+      }
+      if (
+        word === "LOCK" &&
+        isWord(idx + 1, "IN") &&
+        isWord(idx + 2, "SHARE") &&
+        isWord(idx + 3, "MODE")
+      ) {
+        return false;
+      }
+    }
+
+    let pos = 0;
+    while (tokens[pos]?.type === "other" && tokens[pos].text === "(") pos += 1;
+    if (isWord(pos, "SELECT")) return true;
+    if (!isWord(0, "WITH")) return false;
+
+    let p = 1;
+    if (isWord(p, "RECURSIVE")) p += 1;
+    while (p < tokens.length) {
+      const nameTok = tokens[p];
+      if (!nameTok || (nameTok.type !== "word" && nameTok.type !== "ident")) return false;
+      p += 1;
+      if (tokens[p]?.type === "other" && tokens[p].text === "(") {
+        p = skipBalancedSqlParens(tokens, p);
+        if (p === -1) return false;
+      }
+      if (!isWord(p, "AS")) return false;
+      p += 1;
+      if (isWord(p, "NOT") && isWord(p + 1, "MATERIALIZED")) {
+        p += 2;
+      } else if (isWord(p, "MATERIALIZED")) {
+        p += 1;
+      }
+      if (tokens[p]?.type !== "other" || tokens[p].text !== "(") return false;
+      p = skipBalancedSqlParens(tokens, p);
+      if (p === -1) return false;
+      if (tokens[p]?.type === "other" && tokens[p].text === ",") {
+        p += 1;
+        continue;
+      }
+      break;
+    }
+
+    while (tokens[p]?.type === "other" && tokens[p].text === "(") p += 1;
+    return isWord(p, "SELECT");
+  }
+
+  function renderJsonBlock(value) {
+    if (typeof value === "string") {
+      return `<pre class="json-pre mono">${esc(value)}</pre>`;
+    }
+    let text;
+    try {
+      text = JSON.stringify(value, null, 2);
+    } catch {
+      text = String(value);
+    }
+    return `<pre class="json-pre mono">${esc(text ?? "null")}</pre>`;
+  }
+
+  function renderValueCell(value) {
+    if (value === null || value === undefined) return '<span class="muted">null</span>';
+    if (typeof value === "object") {
+      return renderJsonBlock(value);
+    }
+    return esc(value);
+  }
+
+  function renderObjectOrJson(val) {
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      return `<table class="kv-table"><tbody>${kvRows(
+        Object.entries(val).map(([k, v]) => [k, renderValueCell(v)]),
+        true,
+      )}</tbody></table>`;
+    }
+    return renderJsonBlock(val);
   }
 
   function queryKey(q) {
@@ -230,14 +1354,165 @@
       .join("")}</div>`;
   }
 
-  function renderQueryRows(data) {
+  function isWarnExplainRow(row, columns, dialect) {
+    if (!Array.isArray(row)) return false;
+    const cols = Array.isArray(columns)
+      ? columns.map((c) =>
+          String(c || "")
+            .trim()
+            .toLowerCase(),
+        )
+      : [];
+
+    if (dialect === "mysql") {
+      const typeIdx = cols.indexOf("type");
+      if (typeIdx === -1) return false;
+      const cell = row[typeIdx];
+      return typeof cell === "string" && cell.trim().toUpperCase() === "ALL";
+    }
+
+    if (dialect === "postgres") {
+      return row.some(
+        (cell) => typeof cell === "string" && cell.toUpperCase().includes("SEQ SCAN"),
+      );
+    }
+
+    const isSqliteScan = (cell) => {
+      if (typeof cell !== "string") return false;
+      const upper = cell.toUpperCase();
+      return (
+        (upper.startsWith("SCAN ") || upper.includes(" SCAN ")) &&
+        !upper.includes("USING INDEX") &&
+        !upper.includes("USING COVERING INDEX")
+      );
+    };
+
+    if (dialect === "sqlite") {
+      const detailIdx = cols.indexOf("detail");
+      if (detailIdx !== -1) {
+        return isSqliteScan(row[detailIdx]);
+      }
+      return row.some(isSqliteScan);
+    }
+
+    return row.some(
+      (cell) =>
+        isSqliteScan(cell) || (typeof cell === "string" && cell.toUpperCase().includes("SEQ SCAN")),
+    );
+  }
+
+  function formatExplainCell(cell) {
+    if (cell === null || cell === undefined) return "NULL";
+    if (typeof cell === "object") {
+      try {
+        return esc(JSON.stringify(cell));
+      } catch {
+        return esc(String(cell));
+      }
+    }
+    return esc(cell);
+  }
+
+  function renderExplainBox(requestId, idx) {
+    if (!requestId) return "";
+    const key = `${requestId}:${idx}`;
+    const entry = state.explains.get(key);
+    if (!entry || entry.hidden) return "";
+
+    if (entry.loading) {
+      return `
+        <div class="explain-box" role="status">
+          <div class="explain-head">
+            <span class="explain-title">Running EXPLAIN…</span>
+            <button type="button" class="copy-btn" data-action="close-explain" data-explain-key="${esc(key)}" aria-label="Close EXPLAIN">×</button>
+          </div>
+        </div>`;
+    }
+
+    if (entry.error) {
+      return `
+        <div class="explain-box explain-err" role="alert">
+          <div class="explain-head">
+            <span class="explain-title">EXPLAIN failed</span>
+            <button type="button" class="copy-btn" data-action="close-explain" data-explain-key="${esc(key)}" aria-label="Close EXPLAIN">×</button>
+          </div>
+          <div class="explain-msg">${esc(entry.error)}</div>
+        </div>`;
+    }
+
+    const res = entry.data || {};
+    const columns = Array.isArray(res.columns) ? res.columns : [];
+    const rows = Array.isArray(res.rows) ? res.rows : [];
+    const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+
+    const warningsHtml = warnings.length
+      ? `<div class="explain-warnings">${warnings
+          .map(
+            (w) =>
+              `<div class="explain-warn-item"><span class="badge warn">SCAN</span><span>${esc(w)}</span></div>`,
+          )
+          .join("")}</div>`
+      : "";
+
+    const noteHtml = res.note ? `<div class="explain-note">${esc(res.note)}</div>` : "";
+
+    const explainDialect = normalizeSqlDriver(res.driver);
+    const tableHtml = columns.length
+      ? `<div class="table-wrap"><table class="data-table mono">
+          <thead><tr>${columns.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead>
+          <tbody>${
+            rows.length
+              ? rows
+                  .map(
+                    (r) =>
+                      `<tr class="${isWarnExplainRow(r, columns, explainDialect) ? "explain-row-warn" : ""}">${(Array.isArray(
+                        r,
+                      )
+                        ? r
+                        : []
+                      )
+                        .map((cell) => `<td>${formatExplainCell(cell)}</td>`)
+                        .join("")}</tr>`,
+                  )
+                  .join("")
+              : `<tr><td colspan="${columns.length}">(no rows)</td></tr>`
+          }</tbody>
+        </table></div>`
+      : '<div class="explain-note">EXPLAIN returned no columns.</div>';
+
+    return `
+      <div class="explain-box" role="status">
+        <div class="explain-head">
+          <div class="explain-head-left">
+            <span class="explain-title">EXPLAIN</span>
+            ${res.driver ? `<span class="badge info mono">${esc(res.driver)}</span>` : ""}
+            ${typeof entry.durationMs === "number" ? `<span class="badge mono">${formatMs(entry.durationMs)}</span>` : ""}
+            ${
+              warnings.length
+                ? `<span class="badge err">${esc(warnings.length)} ${warnings.length === 1 ? "warning" : "warnings"}</span>`
+                : '<span class="badge ok">No full scan warnings</span>'
+            }
+          </div>
+          <button type="button" class="copy-btn" data-action="close-explain" data-explain-key="${esc(key)}" aria-label="Close EXPLAIN">×</button>
+        </div>
+        ${warningsHtml}
+        ${noteHtml}
+        ${tableHtml}
+      </div>`;
+  }
+
+  function renderQueryRows(data, detail) {
+    const requestId = detail?.id || state.selectedId;
     const statements = Array.isArray(data?.statements) ? data.statements : [];
     const nPlusOne = findNPlusOne(statements);
+    const threshold = slowThresholdMs(data);
     // Lens stops capturing past its limit, so a truncated request may have run more.
     const atLeast = Number(data?.truncated_count ?? 0) > 0 ? "≥" : "";
     // Exact repeats (same SQL and bindings): how often, and how long they took in total.
     const exact = new Map();
+    let hasSlow = false;
     for (const q of statements) {
+      if (elapsed(q) >= threshold) hasSlow = true;
       const key = queryKey(q);
       if (key === null) continue;
       const entry = exact.get(key) || { count: 0, ms: 0 };
@@ -254,14 +1529,16 @@
         const key = queryKey(q);
         const dup = key !== null && exact.get(key).count > 1;
         const n1 = nPlusOne.get(q.sql);
+        const slow = elapsed(q) >= threshold;
         // Repeats of the same N+1 or exact-duplicate query collapse into one card.
         const group = n1 ? `n1:${q.sql}` : dup && q.sql ? `dup:${key}` : null;
         if (group && !firstIdx.has(group)) firstIdx.set(group, idx);
-        return { q, idx, dup, n1, group, stats: n1 || exact.get(key) };
+        return { q, idx, dup, n1, slow, group, stats: n1 || exact.get(key) };
       })
-      .filter(({ q, dup, n1 }) => {
+      .filter(({ q, dup, n1, slow }) => {
         if (state.duplicatesOnly && hasDup && !dup) return false;
         if (state.nPlusOneOnly && nPlusOne.size && !n1) return false;
+        if (state.slowOnly && hasSlow && !slow) return false;
         if (!needle) return true;
         const sql = String(q.sql ?? "").toLowerCase();
         const loc = String(q.location ?? "").toLowerCase();
@@ -294,32 +1571,57 @@
     }
     const visible = units.slice(0, limit);
     const hiddenCount = units.length - visible.length;
+    const explainAllowed = state.meta?.explain_enabled !== false;
 
+    const formatDisplaySql = (rawSql, driver) =>
+      highlightSql(state.sqlPretty ? formatSqlPretty(rawSql, driver) : rawSql, driver);
     const bindingsHtml = (q) => renderBindingsHtml(q.bindings);
-    const copyBtn = (idx) =>
-      `<button type="button" class="copy-btn" data-copy-idx="${idx}" title="Copy SQL" aria-live="polite">Copy</button>`;
+    const copyBtn = (q, idx) =>
+      `<button type="button" class="copy-btn" data-copy-idx="${idx}" title="Copy SQL: ${esc(truncateStr(q?.sql ?? "", 120))}" aria-live="polite">Copy</button>`;
+    const copyRunnableBtn = (q, idx) =>
+      Array.isArray(q?.bindings) && q.bindings.length > 0
+        ? `<button type="button" class="copy-btn" data-copy-runnable-idx="${idx}" title="Copy runnable SQL with bindings interpolated" aria-live="polite">Copy SQL+</button>`
+        : "";
+    const explainBtn = (q, idx) => {
+      if (!explainAllowed || !isExplainableSelect(q?.sql, q?.driver)) return "";
+      const entry = requestId ? state.explains.get(`${requestId}:${idx}`) : null;
+      const explainOpen = Boolean(entry && !entry.hidden);
+      return `<button type="button" class="copy-btn${explainOpen ? " active" : ""}" data-action="explain-query" data-q-idx="${idx}" aria-expanded="${explainOpen}" title="Run EXPLAIN on this query">Explain</button>`;
+    };
 
-    const renderRow = ({ q, idx, dup }) => `
-          <div class="q-row${dup ? " q-dup" : ""}" data-q-idx="${idx}" tabindex="-1">
+    const renderRow = ({ q, idx, dup, slow }) => {
+      const connDriver = [q.connection, q.driver].filter(Boolean).map(esc).join(" · ");
+      const locParts = [
+        renderLocation(q.location),
+        q.joined_transaction ? "in transaction" : "",
+      ].filter(Boolean);
+      return `
+          <div class="q-row${dup ? " q-dup" : ""}${slow ? " q-slow" : ""}" data-q-idx="${idx}" tabindex="-1">
             <div class="q-top">
               <span class="q-idx">${idx + 1}</span>
-              <code class="q-sql">${esc(q.sql)}</code>
+              <code class="q-sql">${formatDisplaySql(q.sql, q.driver)}</code>
               <div class="q-meta">
-                <span class="badge">${esc(q.connection)} · ${esc(q.driver)}</span>
+                ${slow ? '<span class="badge err">SLOW</span>' : ""}
+                ${connDriver ? `<span class="badge">${connDriver}</span>` : ""}
                 <span class="badge mono">${formatMs(elapsed(q))}</span>
-                ${copyBtn(idx)}
+                ${explainBtn(q, idx)}
+                ${copyRunnableBtn(q, idx)}
+                ${copyBtn(q, idx)}
               </div>
             </div>
             ${bindingsHtml(q)}
-            <div class="q-loc mono">${esc(q.location)}${q.joined_transaction ? " · in transaction" : ""}</div>
+            ${locParts.length ? `<div class="q-loc mono">${locParts.join(" · ")}</div>` : ""}
+            ${renderExplainBox(requestId, idx)}
           </div>`;
+    };
 
     const renderRun = (run, sameLocation, maxMs, isN1) => `
               <div class="q-run" data-q-idx="${run.idx}" tabindex="-1">
                 <span class="q-idx">${run.idx + 1}</span>
                 <div class="q-run-main">
                   ${bindingsHtml(run.q)}
-                  ${sameLocation ? "" : `<span class="q-loc mono">${esc(run.q.location)}</span>`}
+                  ${sameLocation || !run.q.location ? "" : `<span class="q-loc mono">${renderLocation(run.q.location)}</span>`}
+                  ${run.slow ? '<span class="badge err">SLOW</span>' : ""}
                   ${run.q.joined_transaction ? '<span class="badge">in transaction</span>' : ""}
                   ${isN1 && run.dup ? '<span class="badge warn">Duplicate</span>' : ""}
                 </div>
@@ -334,9 +1636,13 @@
     const renderGroup = (runs) => {
       const { q, group, stats } = runs[0];
       const isN1 = group.startsWith("n1:");
-      const id = `${state.selectedId}:${firstIdx.get(group)}`;
-      const open = state.expandedGroups.has(id) || runs.some((r) => r.idx === state.ensureQueryIdx);
+      const id = `${requestId}:${firstIdx.get(group)}`;
+      if (runs.some((r) => r.idx === state.ensureQueryIdx)) {
+        state.expandedGroups.add(id);
+      }
+      const open = state.expandedGroups.has(id);
       const sameLocation = runs.every((r) => r.q.location === q.location);
+      const hasSlowRun = runs.some((r) => r.slow);
       const atLeastCount = `${atLeast}${stats.count}`;
       const title = isN1
         ? `This query ran ${atLeast ? "at least " : ""}${stats.count} times, ${formatMs(stats.ms)} in total`
@@ -353,26 +1659,33 @@
         const h = Math.max(2, Math.round((peak / maxMs) * 18));
         return `<rect x="${i * 5}" y="${20 - h}" width="3" height="${h}" rx="1"/>`;
       }).join("");
-      const sub = [sameLocation ? esc(q.location) : "", `${esc(q.connection)} · ${esc(q.driver)}`]
-        .filter(Boolean)
-        .join(" · ");
+      const connDriver = [q.connection, q.driver].filter(Boolean).map(esc).join(" · ");
+      const sub = [sameLocation ? esc(q.location) : "", connDriver].filter(Boolean).join(" · ");
       const note =
         runs.length < stats.count ? `Showing ${runs.length} of ${atLeastCount} runs` : "";
+      const firstRun = runs[0];
+      const footLoc =
+        sameLocation && firstRun.q.location && buildEditorHref(firstRun.q.location)
+          ? renderLocation(firstRun.q.location)
+          : "";
+      const footLeft = [note, footLoc].filter(Boolean).join(" · ");
       return `
           <div class="q-group${isN1 ? "" : " dup"}${open ? " open" : ""}">
             <button type="button" class="q-group-head" data-action="toggle-group" data-group="${esc(id)}" aria-expanded="${open}" aria-label="${esc(label)}" title="Show or hide ${runs.length} ${runs.length === 1 ? "run" : "runs"}">
               <span class="q-tile" title="${title}" aria-hidden="true"><b>${atLeastCount}×</b><i>${isN1 ? "N+1" : "Dup"}</i></span>
               <span class="q-group-main">
-                <code class="q-sql">${esc(q.sql)}</code>
+                <code class="q-sql">${formatDisplaySql(q.sql, q.driver)}</code>
                 <span class="q-group-sub mono">${sub}</span>
               </span>
+              ${hasSlowRun ? '<span class="badge err" aria-hidden="true">SLOW</span>' : ""}
               <svg class="q-spark" width="${bars * 5 - 2}" height="20" aria-hidden="true">${spark}</svg>
               <span class="q-total" aria-hidden="true"><b>${formatMs(stats.ms)}</b><i>total</i></span>
               <span class="q-chevron" aria-hidden="true">›</span>
             </button>
             <div class="q-runs"${open ? "" : " inert"}><div class="q-runs-clip"><div class="q-runs-panel">
               ${runs.map((run) => renderRun(run, sameLocation, maxMs, isN1)).join("")}
-              <div class="q-runs-foot"><span class="q-run-note">${note}</span>${copyBtn(runs[0].idx)}</div>
+              <div class="q-runs-foot"><span class="q-run-note">${footLeft}</span><div class="q-runs-actions">${explainBtn(firstRun.q, firstRun.idx)}${copyRunnableBtn(firstRun.q, firstRun.idx)}${copyBtn(firstRun.q, firstRun.idx)}</div></div>
+              ${renderExplainBox(requestId, firstRun.idx)}
             </div></div></div>
           </div>`;
     };
@@ -388,16 +1701,27 @@
     return rows + footer;
   }
 
-  function renderQueries(data) {
+  function renderQueries(data, detail) {
     const statements = Array.isArray(data?.statements) ? data.statements : [];
     if (!statements.length) {
       return '<div class="empty">No database queries executed during this request.</div>';
     }
 
+    const threshold = slowThresholdMs(data);
     const count = Number(data?.count ?? statements.length);
-    const dupCount = Number(data?.duplicate_count ?? 0);
+    const exactCounts = new Map();
+    for (const q of statements) {
+      const key = queryKey(q);
+      if (key !== null) exactCounts.set(key, (exactCounts.get(key) || 0) + 1);
+    }
+    let exactDupRuns = 0;
+    for (const c of exactCounts.values()) {
+      if (c > 1) exactDupRuns += c - 1;
+    }
+    const dupCount = Number(data?.duplicate_count) || exactDupRuns;
     const similarCount = Number(data?.similar_count ?? 0);
     const truncCount = Number(data?.truncated_count ?? 0);
+    const slowCount = statements.filter((q) => elapsed(q) >= threshold).length;
     let nPlusOneCount = 0;
     for (const group of findNPlusOne(statements).values()) nPlusOneCount += group.count;
 
@@ -418,6 +1742,11 @@
               : ""
           }
           ${
+            slowCount > 0
+              ? `<span class="sep">·</span><button type="button" class="badge-btn err ${state.slowOnly ? "active" : ""}" data-action="toggle-slow" aria-pressed="${state.slowOnly}">${esc(slowCount)} slow (≥${esc(threshold)}ms)</button>`
+              : ""
+          }
+          ${
             similarCount > 0
               ? `<span class="sep">·</span><span class="badge">${esc(similarCount)} similar</span>`
               : ""
@@ -428,9 +1757,89 @@
               : ""
           }
         </div>
-        <input class="filter-input" data-action="filter-queries" type="search" placeholder="Filter SQL or file…" value="${esc(state.queryFilter)}" aria-label="Filter queries" />
+        <div class="q-summary-right">
+          <button type="button" class="icon-btn ${state.sqlPretty ? "active" : ""}" data-action="toggle-sql-pretty" aria-pressed="${state.sqlPretty}" title="Toggle SQL pretty-print formatting">Pretty</button>
+          <input class="filter-input" data-action="filter-queries" type="search" placeholder="Filter SQL or file…" value="${esc(state.queryFilter)}" aria-label="Filter queries" />
+        </div>
       </div>
-      <div class="q-list" id="q-list">${renderQueryRows(data)}</div>`;
+      <div class="q-list" id="q-list">${renderQueryRows(data, detail)}</div>`;
+  }
+
+  function renderAllRoutesRows(currentRoute) {
+    const entry = state.allRoutes;
+    if (!entry || entry.loading) {
+      return '<div class="empty">Loading registered routes…</div>';
+    }
+    if (entry.error) {
+      return `<div class="err-box">${esc(entry.error)} <button type="button" class="copy-btn" data-action="retry-routes">Retry</button></div>`;
+    }
+    const routes = Array.isArray(entry.routes) ? entry.routes : [];
+    if (!routes.length) {
+      return '<div class="empty">No registered routes reported by the application.</div>';
+    }
+    const needle = state.routesFilter.trim().toLowerCase();
+    const filtered = routes.filter((r) => {
+      if (!needle) return true;
+      const methods = Array.isArray(r.methods) ? r.methods.join(" ") : String(r.method || "");
+      const mw = Array.isArray(r.middleware) ? r.middleware.join(" ") : "";
+      return (
+        methods.toLowerCase().includes(needle) ||
+        String(r.uri || "")
+          .toLowerCase()
+          .includes(needle) ||
+        String(r.domain || "")
+          .toLowerCase()
+          .includes(needle) ||
+        String(r.handler || "")
+          .toLowerCase()
+          .includes(needle) ||
+        mw.toLowerCase().includes(needle)
+      );
+    });
+    if (!filtered.length) {
+      return '<div class="empty">No routes match the current filter.</div>';
+    }
+    const visible = filtered.slice(0, MAX_RENDERED_ROUTES);
+    const hiddenCount = filtered.length - visible.length;
+    const currentMethod = currentRoute?.method ? String(currentRoute.method).toUpperCase() : "";
+    const rowsHtml = visible
+      .map((r) => {
+        const methods = Array.isArray(r.methods) ? r.methods : r.method ? [String(r.method)] : [];
+        const upperMethods = methods.map((m) => String(m).toUpperCase());
+        const methodMatches =
+          !currentMethod || !upperMethods.length || upperMethods.includes(currentMethod);
+        const mw = Array.isArray(r.middleware) ? r.middleware : [];
+        const isCurrent =
+          Boolean(currentRoute?.uri) &&
+          r.uri === currentRoute.uri &&
+          methodMatches &&
+          (!currentRoute.domain || r.domain === currentRoute.domain) &&
+          (!currentRoute.handler || r.handler === currentRoute.handler);
+        const methodsHtml = methods
+          .map((m) => `<span class="badge info mono">${esc(m)}</span>`)
+          .join(" ");
+        const mwHtml = mw.length
+          ? `<div class="chip-list">${mw.map((m) => `<span class="badge mono">${esc(m)}</span>`).join("")}</div>`
+          : '<span class="muted">—</span>';
+        return `<tr class="${isCurrent ? "route-current" : ""}">
+          <td>${methodsHtml || "—"}</td>
+          <td class="mono">${esc(r.uri || "—")}</td>
+          <td class="mono">${esc(r.domain || "—")}</td>
+          <td class="mono">${esc(r.handler || "—")}</td>
+          <td>${mwHtml}</td>
+        </tr>`;
+      })
+      .join("");
+
+    const footer =
+      hiddenCount > 0
+        ? `<div class="empty">Showing first ${visible.length} of ${filtered.length} routes.</div>`
+        : "";
+
+    return `<div class="table-wrap"><table class="data-table">
+      <thead><tr><th>Methods</th><th>URI</th><th>Domain</th><th>Handler</th><th>Middleware</th></tr></thead>
+      <tbody>${rowsHtml}</tbody>
+    </table></div>${footer}`;
   }
 
   function renderRoute(data) {
@@ -443,7 +1852,12 @@
       : data?.is_inertia
         ? "Yes (XHR)"
         : "No";
-    return `<table class="kv-table"><tbody>${kvRows([
+    const middlewareList = Array.isArray(data?.middleware) ? data.middleware : [];
+    const middlewareHtml = middlewareList.length
+      ? `<div class="chip-list">${middlewareList.map((m) => `<span class="badge mono">${esc(m)}</span>`).join("")}</div>`
+      : "—";
+
+    const rows = [
       ["Method", esc(data?.method)],
       ["Path", `${esc(data?.path)}${data?.query_string ? `?${esc(data.query_string)}` : ""}`],
       [
@@ -451,14 +1865,120 @@
         `<span class="badge ${statusTone(data?.status)} mono">${esc(data?.status)}</span>`,
       ],
       ["Route URI", esc(data?.uri || "—")],
+    ];
+    if (data?.domain) {
+      rows.push(["Domain", esc(data.domain)]);
+    }
+    rows.push(
       ["Handler", esc(data?.handler || "—")],
+      ["Middleware", middlewareHtml],
       ["Route Params", params],
       ["Inertia", inertia],
-    ])}</tbody></table>`;
+    );
+
+    const routeCount = Array.isArray(state.allRoutes?.routes)
+      ? ` (${state.allRoutes.routes.length})`
+      : "";
+
+    const allRoutesSection = state.showAllRoutes
+      ? `<div class="routes-browser">
+          <div class="q-summary">
+            <div class="q-summary-left"><span class="section-title">Registered Routes<span id="routes-count">${esc(routeCount)}</span></span></div>
+            <input class="filter-input" data-action="filter-routes" type="search" placeholder="Filter method, URI, handler…" value="${esc(state.routesFilter)}" aria-label="Filter registered routes" />
+          </div>
+          <div id="routes-list">${renderAllRoutesRows(data)}</div>
+        </div>`
+      : "";
+
+    return `
+      <div class="route-actions">
+        <button type="button" class="icon-btn ${state.showAllRoutes ? "active" : ""}" data-action="toggle-all-routes" aria-pressed="${state.showAllRoutes}">${state.showAllRoutes ? "Hide All Routes" : "Browse All Routes"}</button>
+      </div>
+      <table class="kv-table"><tbody>${kvRows(rows)}</tbody></table>
+      ${allRoutesSection}`;
+  }
+
+  function queryParamEntries(raw) {
+    if (Array.isArray(raw)) {
+      return raw
+        .filter((item) => Array.isArray(item) && item.length >= 2)
+        .map(([k, v]) => [String(k ?? ""), v]);
+    }
+    return objectEntries(raw);
   }
 
   function renderRequest(data) {
+    const redirectInHistory = Boolean(
+      data?.redirect_from && state.summaries.some((r) => r.id === data.redirect_from),
+    );
+    const redirectFromHtml = data?.redirect_from
+      ? `<div class="redirect-banner">
+          <span>← Redirected from <strong class="mono">${esc(data.redirect_from_label || data.redirect_from)}</strong></span>
+          ${
+            redirectInHistory
+              ? `<button type="button" class="copy-btn" data-action="select-request" data-id="${esc(data.redirect_from)}">Inspect redirect</button>`
+              : '<button type="button" class="copy-btn" disabled title="Redirect request is no longer in history">Inspect redirect</button>'
+          }
+        </div>`
+      : "";
+    const redirectToHtml = data?.redirect_to
+      ? `<div class="redirect-banner redirect-out">
+          <span>→ Redirected to <strong class="mono">${esc(data.redirect_to)}</strong></span>
+        </div>`
+      : "";
+
+    const respBytes = Number(data?.response_bytes) || 0;
+    const respType = data?.response_content_type || "";
+    const metaBarHtml =
+      respBytes > 0 || respType
+        ? `<div class="q-summary">
+            <div class="q-summary-left">
+              ${respBytes > 0 ? `<span>Response Size: <strong class="mono">${esc(formatBytes(respBytes))}</strong></span>` : ""}
+              ${respBytes > 0 && respType ? '<span class="sep">·</span>' : ""}
+              ${respType ? `<span>Content-Type: <strong class="mono">${esc(respType)}</strong></span>` : ""}
+            </div>
+          </div>`
+        : "";
+
+    const queryEntries = queryParamEntries(data?.query_params);
+    const queryParamsHtml = queryEntries.length
+      ? `<div class="req-section">
+          <div class="section-title">Query Parameters</div>
+          <table class="kv-table"><tbody>${kvRows(
+            queryEntries.map(([k, v]) => [k, renderValueCell(v)]),
+            true,
+          )}</tbody></table>
+        </div>`
+      : "";
+
+    const hasInput = !isEmptyValue(data?.input);
+    const inputHtml = hasInput
+      ? `<div class="req-section">
+          <div class="section-title">Request Input</div>
+          ${renderObjectOrJson(data.input)}
+        </div>`
+      : "";
+
+    const hasPreview =
+      data?.response_preview !== null &&
+      data?.response_preview !== undefined &&
+      data?.response_preview !== "";
+    const previewHtml = hasPreview
+      ? `<div class="req-section">
+          <details class="lens-details" open>
+            <summary>Response Preview</summary>
+            <div class="details-body" tabindex="0">${renderJsonBlock(data.response_preview)}</div>
+          </details>
+        </div>`
+      : "";
+
     return `
+      ${redirectFromHtml}
+      ${redirectToHtml}
+      ${metaBarHtml}
+      ${queryParamsHtml}
+      ${inputHtml}
+      ${previewHtml}
       <div class="split">
         <div>
           <div class="section-title">Request Headers</div>
@@ -471,14 +1991,14 @@
       </div>`;
   }
 
-  function messageEntries(obj) {
+  function objectEntries(obj) {
     return obj && typeof obj === "object" && !Array.isArray(obj) ? Object.entries(obj) : [];
   }
 
   function matchesMessageFilter(m, needle) {
     if (!needle) return true;
-    const fields = messageEntries(m?.fields);
-    const context = messageEntries(m?.context);
+    const fields = objectEntries(m?.fields);
+    const context = objectEntries(m?.context);
     return (
       String(m?.message ?? "")
         .toLowerCase()
@@ -527,8 +2047,8 @@
         const tone = messageTone(level);
         const rowTone = level === "error" ? "msg-row-err" : level === "warn" ? "msg-row-warn" : "";
         const text = String(m?.message ?? "");
-        const fieldEntries = messageEntries(m?.fields);
-        const contextEntries = messageEntries(m?.context);
+        const fieldEntries = objectEntries(m?.fields);
+        const contextEntries = objectEntries(m?.context);
         const chipsHtml =
           fieldEntries.length || contextEntries.length
             ? `<div class="msg-fields">${fieldEntries
@@ -548,7 +2068,9 @@
         if (typeof m?.offset_ms === "number") {
           metaParts.push(`<span class="badge mono">+${formatMs(m.offset_ms)}</span>`);
         }
-        const locHtml = m?.location ? `<div class="msg-loc mono">${esc(m.location)}</div>` : "";
+        const locHtml = m?.location
+          ? `<div class="msg-loc mono">${renderLocation(m.location)}</div>`
+          : "";
         return `
           <div class="q-row ${rowTone}">
             <div class="q-top">
@@ -696,21 +2218,90 @@
     };
   }
 
-  function resolveTimelineMessage(ev, detail) {
+  function resolveTimelineMessageItem(ev, detail) {
     const items = getMessageItems(detail);
-    const item =
-      Number.isInteger(ev?.message_index) && ev.message_index >= 0
-        ? items[ev.message_index] || null
-        : null;
+    return Number.isInteger(ev?.message_index) && ev.message_index >= 0
+      ? items[ev.message_index] || null
+      : null;
+  }
+
+  function resolveTimelineMessage(ev, detail) {
+    const item = resolveTimelineMessageItem(ev, detail);
     return String(item?.message ?? ev?.label ?? "");
   }
 
   function resolveTimelineSpanLabel(ev, detail) {
+    if (ev?.source === "tracing") {
+      return String(ev?.label ?? "");
+    }
     const tlCol = detail?.collectors?.find((c) => c.id === "timeline");
     const spans = Array.isArray(tlCol?.data?.spans) ? tlCol.data.spans : [];
     const span =
       Number.isInteger(ev?.span_index) && ev.span_index >= 0 ? spans[ev.span_index] || null : null;
     return String(span?.label ?? ev?.label ?? "");
+  }
+
+  function resolveTimelineCache(ev, detail) {
+    const col = detail?.collectors?.find((c) => c.id === "cache");
+    const items = Array.isArray(col?.data?.events) ? col.data.events : [];
+    const item =
+      Number.isInteger(ev?.cache_index) && ev.cache_index >= 0
+        ? items[ev.cache_index] || null
+        : null;
+    return {
+      operation: item?.operation ?? ev?.operation ?? "hit",
+      store: item?.store ?? ev?.store ?? "",
+      key: item?.key ?? "",
+      ttl_seconds: item?.ttl_seconds ?? null,
+    };
+  }
+
+  function resolveTimelineHttp(ev, detail) {
+    const col = detail?.collectors?.find((c) => c.id === "http_client");
+    const items = Array.isArray(col?.data?.requests) ? col.data.requests : [];
+    const item =
+      Number.isInteger(ev?.http_index) && ev.http_index >= 0 ? items[ev.http_index] || null : null;
+    return {
+      method: item?.method ?? ev?.method ?? "GET",
+      url: item?.url ?? ev?.label ?? "",
+      status: item?.status ?? ev?.status ?? null,
+      error: item?.error ?? ev?.error ?? null,
+    };
+  }
+
+  function resolveTimelineView(ev, detail) {
+    const col = detail?.collectors?.find((c) => c.id === "views");
+    const items = Array.isArray(col?.data?.templates) ? col.data.templates : [];
+    const item =
+      Number.isInteger(ev?.view_index) && ev.view_index >= 0 ? items[ev.view_index] || null : null;
+    return {
+      name: item?.name ?? ev?.label ?? "",
+      engine: item?.engine ?? ev?.engine ?? "",
+    };
+  }
+
+  function resolveTimelineException(ev, detail) {
+    const col = detail?.collectors?.find((c) => c.id === "exceptions");
+    const items = Array.isArray(col?.data?.items) ? col.data.items : [];
+    const item =
+      Number.isInteger(ev?.exception_index) && ev.exception_index >= 0
+        ? items[ev.exception_index] || null
+        : null;
+    return {
+      error_type: item?.error_type ?? ev?.error_type ?? "Error",
+      message: item?.message ?? ev?.label ?? "",
+      status: item?.status ?? ev?.status ?? 500,
+      location: item?.location ?? "",
+      chain: Array.isArray(item?.chain) ? item.chain : [],
+    };
+  }
+
+  function cacheOpTone(op) {
+    const lower = String(op || "").toLowerCase();
+    if (lower === "hit") return "ok";
+    if (lower === "miss") return "warn";
+    if (lower === "write") return "info";
+    return "muted";
   }
 
   function timelineShortLabel(ev, resolvedSql) {
@@ -735,6 +2326,10 @@
     }
     if (ev?.kind === "message") return raw || "(empty message)";
     if (ev?.kind === "span") return raw || "span";
+    if (ev?.kind === "cache") return raw || "cache";
+    if (ev?.kind === "http") return raw || "HTTP";
+    if (ev?.kind === "view") return raw || "view";
+    if (ev?.kind === "exception") return raw || ev?.error_type || "exception";
     return raw || "SQL";
   }
 
@@ -917,6 +2512,10 @@
     const queryEvents = allEvents.filter((e) => e.kind === "query");
     const spanEvents = allEvents.filter((e) => e.kind === "span");
     const msgEvents = allEvents.filter((e) => e.kind === "message");
+    const cacheEvents = allEvents.filter((e) => e.kind === "cache");
+    const httpEvents = allEvents.filter((e) => e.kind === "http");
+    const viewEvents = allEvents.filter((e) => e.kind === "view");
+    const exceptionEvents = allEvents.filter((e) => e.kind === "exception");
 
     // Compute inter-query gaps strictly over query intervals so enclosing spans
     // do not advance prevEnd and hide idle/app gaps between child queries.
@@ -934,6 +2533,8 @@
       queryOrderByOrder.set(queryEvents[i].order, i + 1);
     }
 
+    const queriesCol = detail?.collectors?.find((c) => c.id === "queries");
+    const threshold = slowThresholdMs(queriesCol?.data);
     const slowOrders = new Set();
     let slowestQuery = null;
     for (const ev of queryEvents) {
@@ -941,7 +2542,7 @@
       if (!slowestQuery || dur > (Number(slowestQuery.duration_ms) || 0)) {
         slowestQuery = ev;
       }
-      const isAbsoluteSlow = dur >= SLOW_QUERY_MS;
+      const isAbsoluteSlow = dur >= threshold;
       const isDominant =
         queryEvents.length >= 2 && rawTotal >= 1 && dur >= 1 && dur >= rawTotal * 0.35;
       if (isAbsoluteSlow || isDominant) {
@@ -963,6 +2564,10 @@
       queryEvents,
       spanEvents,
       msgEvents,
+      cacheEvents,
+      httpEvents,
+      viewEvents,
+      exceptionEvents,
       gapByOrder,
       queryOrderByOrder,
       slowOrders,
@@ -1049,7 +2654,7 @@
       return `
         <div class="tl-detail" id="${detailId}">
           <div class="tl-detail-top">
-            <code class="q-sql" tabindex="0">${esc(resolved.sql)}</code>
+            <code class="q-sql" tabindex="0">${highlightSql(resolved.sql, resolved.driver)}</code>
             <div class="tl-detail-actions">
               <button type="button" class="copy-btn" data-action="tl-copy-sql" data-tl-order="${esc(ev.order)}">Copy SQL</button>
               ${
@@ -1061,7 +2666,7 @@
           </div>
           ${bindingsHtml}
           <div class="tl-detail-meta">${meta}</div>
-          ${resolved.location ? `<div class="tl-detail-loc mono">${esc(resolved.location)}</div>` : ""}
+          ${resolved.location ? `<div class="tl-detail-loc mono">${renderLocation(resolved.location)}</div>` : ""}
         </div>`;
     }
 
@@ -1089,6 +2694,8 @@
           : formatMs(innerSumMs);
 
       const meta = [
+        ev.source === "tracing" ? '<span class="badge info">tracing</span>' : "",
+        ev.target ? `<span class="badge mono">${esc(ev.target)}</span>` : "",
         `<span class="badge mono">Order #${esc(ev.order)}</span>`,
         `<span class="badge mono">Start +${formatMs(startMs)}</span>`,
         `<span class="badge mono">Duration ${formatMs(durMs)} (${sharePct.toFixed(1)}%)</span>`,
@@ -1107,6 +2714,84 @@
         </div>`;
     }
 
+    if (ev.kind === "cache") {
+      const resolved = resolveTimelineCache(ev, detail);
+      const op = String(resolved.operation || "hit").toUpperCase();
+      const tone = cacheOpTone(resolved.operation);
+      const badgeTone = tone === "muted" ? "" : tone;
+      const meta = [
+        `<span class="badge ${badgeTone}">${esc(op)}</span>`,
+        resolved.store ? `<span class="badge mono">${esc(resolved.store)}</span>` : "",
+        resolved.ttl_seconds != null
+          ? `<span class="badge mono">TTL ${esc(resolved.ttl_seconds)}s</span>`
+          : "",
+        `<span class="badge mono">Order #${esc(ev.order)}</span>`,
+        `<span class="badge mono">Start +${formatMs(startMs)}</span>`,
+        `<span class="badge mono">Duration ${formatMs(durMs)} (${sharePct.toFixed(1)}%)</span>`,
+      ]
+        .filter(Boolean)
+        .join("");
+      return `
+        <div class="tl-detail" id="${detailId}">
+          <div class="tl-detail-msg mono">${esc(resolved.key || ev.label || op)}</div>
+          <div class="tl-detail-meta">${meta}</div>
+        </div>`;
+    }
+
+    if (ev.kind === "http") {
+      const resolved = resolveTimelineHttp(ev, detail);
+      const hasStatus = typeof resolved.status === "number";
+      const meta = [
+        `<span class="badge info mono">${esc(resolved.method)}</span>`,
+        hasStatus
+          ? `<span class="badge ${statusTone(resolved.status)} mono">${esc(resolved.status)}</span>`
+          : '<span class="badge err">ERR</span>',
+        `<span class="badge mono">Order #${esc(ev.order)}</span>`,
+        `<span class="badge mono">Start +${formatMs(startMs)}</span>`,
+        `<span class="badge mono">Duration ${formatMs(durMs)} (${sharePct.toFixed(1)}%)</span>`,
+      ].join("");
+      return `
+        <div class="tl-detail" id="${detailId}">
+          <div class="tl-detail-msg mono">${esc(resolved.url)}</div>
+          <div class="tl-detail-meta">${meta}</div>
+          ${resolved.error ? `<div class="err-box http-err mono">${esc(resolved.error)}</div>` : ""}
+        </div>`;
+    }
+
+    if (ev.kind === "view") {
+      const resolved = resolveTimelineView(ev, detail);
+      const meta = [
+        resolved.engine ? `<span class="badge info">${esc(resolved.engine)}</span>` : "",
+        `<span class="badge mono">Order #${esc(ev.order)}</span>`,
+        `<span class="badge mono">Start +${formatMs(startMs)}</span>`,
+        `<span class="badge mono">Duration ${formatMs(durMs)} (${sharePct.toFixed(1)}%)</span>`,
+      ]
+        .filter(Boolean)
+        .join("");
+      return `
+        <div class="tl-detail" id="${detailId}">
+          <div class="tl-detail-msg mono">${esc(resolved.name || ev.label || "view")}</div>
+          <div class="tl-detail-meta">${meta}</div>
+        </div>`;
+    }
+
+    if (ev.kind === "exception") {
+      const resolved = resolveTimelineException(ev, detail);
+      const atPct = totalMs > 0 ? Math.min(100, (startMs / totalMs) * 100) : 0;
+      return `
+        <div class="tl-detail" id="${detailId}">
+          <div class="tl-detail-msg">${esc(resolved.message || resolved.error_type)}</div>
+          <div class="tl-detail-meta">
+            <span class="badge ${statusTone(resolved.status)} mono">${esc(resolved.status)}</span>
+            <span class="badge err mono">${esc(resolved.error_type)}</span>
+            <span class="badge mono">Order #${esc(ev.order)}</span>
+            <span class="badge mono">At +${formatMs(startMs)} (${atPct.toFixed(1)}% of request)</span>
+          </div>
+          ${resolved.location ? `<div class="tl-detail-loc mono">${renderLocation(resolved.location)}</div>` : ""}
+        </div>`;
+    }
+
+    const msgItem = resolveTimelineMessageItem(ev, detail);
     const fullMsg = resolveTimelineMessage(ev, detail);
     const levelTone = messageTone(ev.level || "info");
     const atPct = totalMs > 0 ? Math.min(100, (startMs / totalMs) * 100) : 0;
@@ -1118,6 +2803,7 @@
           <span class="badge mono">Order #${esc(ev.order)}</span>
           <span class="badge mono">At +${formatMs(startMs)} (${atPct.toFixed(1)}% of request)</span>
         </div>
+        ${msgItem?.location ? `<div class="tl-detail-loc mono">${renderLocation(msgItem.location)}</div>` : ""}
       </div>`;
   }
 
@@ -1136,6 +2822,10 @@
       queryEvents,
       spanEvents,
       msgEvents,
+      cacheEvents,
+      httpEvents,
+      viewEvents,
+      exceptionEvents,
       queryOrderByOrder,
       slowOrders,
     } = ctx;
@@ -1144,6 +2834,10 @@
     if (queryEvents.length) validFilters.add("query");
     if (spanEvents.length) validFilters.add("span");
     if (msgEvents.length) validFilters.add("message");
+    if (cacheEvents.length) validFilters.add("cache");
+    if (httpEvents.length) validFilters.add("http");
+    if (viewEvents.length) validFilters.add("view");
+    if (exceptionEvents.length) validFilters.add("exception");
     const activeFilter = validFilters.has(state.timelineFilter) ? state.timelineFilter : "all";
 
     const visibleEvents = allEvents.filter(
@@ -1160,10 +2854,15 @@
     const renderedEvents = orderedEvents.slice(0, MAX_RENDERED_TIMELINE_EVENTS);
     const hiddenEventCount = orderedEvents.length - renderedEvents.length;
 
-    const truncSpans = Number(data?.truncated_count) || 0;
-    const truncQueries = Number(data?.truncated_queries) || 0;
-    const truncMsgs = Number(data?.truncated_messages) || 0;
-    const truncTotal = truncSpans + truncQueries + truncMsgs;
+    const truncTotal =
+      (Number(data?.truncated_count) || 0) +
+      (Number(data?.truncated_queries) || 0) +
+      (Number(data?.truncated_messages) || 0) +
+      (Number(data?.truncated_tracing_spans) || 0) +
+      (Number(data?.truncated_cache_events) || 0) +
+      (Number(data?.truncated_http_calls) || 0) +
+      (Number(data?.truncated_views) || 0) +
+      (Number(data?.truncated_exceptions) || 0);
 
     const sqlMeta =
       sqlSumMs > sqlWallMs + 0.05
@@ -1174,7 +2873,11 @@
       ["all", `All (${allEvents.length})`],
       queryEvents.length ? ["query", `Queries (${queryEvents.length})`] : null,
       spanEvents.length ? ["span", `Spans (${spanEvents.length})`] : null,
+      cacheEvents.length ? ["cache", `Cache (${cacheEvents.length})`] : null,
+      httpEvents.length ? ["http", `HTTP (${httpEvents.length})`] : null,
+      viewEvents.length ? ["view", `Views (${viewEvents.length})`] : null,
       msgEvents.length ? ["message", `Msgs (${msgEvents.length})`] : null,
+      exceptionEvents.length ? ["exception", `Exceptions (${exceptionEvents.length})`] : null,
     ]
       .filter(Boolean)
       .map(
@@ -1200,6 +2903,46 @@
       )
       .join("");
 
+    const reqViewSegsHtml = coalesceOverviewSegments(viewEvents, axisTotal, () => "span", "views")
+      .map(
+        (seg) =>
+          `<span class="tl-seg ${seg.tone}" data-left="${seg.left.toFixed(2)}" data-width="${Math.max(0.6, seg.right - seg.left).toFixed(2)}" title="${esc(seg.title)}"></span>`,
+      )
+      .join("");
+
+    const reqCacheSegsHtml = coalesceOverviewSegments(
+      cacheEvents,
+      axisTotal,
+      (c) => {
+        const tone = cacheOpTone(c.operation);
+        return tone === "ok"
+          ? "insert"
+          : tone === "warn"
+            ? "update"
+            : tone === "info"
+              ? "tx"
+              : "span";
+      },
+      "cache ops",
+    )
+      .map(
+        (seg) =>
+          `<span class="tl-seg ${seg.tone}" data-left="${seg.left.toFixed(2)}" data-width="${Math.max(0.6, seg.right - seg.left).toFixed(2)}" title="${esc(seg.title)}"></span>`,
+      )
+      .join("");
+
+    const reqHttpSegsHtml = coalesceOverviewSegments(
+      httpEvents,
+      axisTotal,
+      (h) => (h.error || (typeof h.status === "number" && h.status >= 400) ? "delete" : "tx"),
+      "HTTP calls",
+    )
+      .map(
+        (seg) =>
+          `<span class="tl-seg ${seg.tone}" data-left="${seg.left.toFixed(2)}" data-width="${Math.max(0.6, seg.right - seg.left).toFixed(2)}" title="${esc(seg.title)}"></span>`,
+      )
+      .join("");
+
     const reqQuerySegsHtml = coalesceOverviewSegments(
       queryEvents,
       axisTotal,
@@ -1218,6 +2961,14 @@
         const left = clampPct(((Number(m.start_ms) || 0) / axisTotal) * 100);
         const tone = messageTone(m.level || "info") || "muted";
         return `<span class="tl-seg-tick ${tone}" data-left="${left.toFixed(2)}" title="${esc(m.level || "info")}: ${esc(truncateStr(m.label, 120))} (+${formatMs(Number(m.start_ms) || 0)})"></span>`;
+      })
+      .join("");
+
+    const reqExcTicksHtml = exceptionEvents
+      .slice(0, 60)
+      .map((ex) => {
+        const left = clampPct(((Number(ex.start_ms) || 0) / axisTotal) * 100);
+        return `<span class="tl-seg-tick err" data-left="${left.toFixed(2)}" title="${esc(ex.error_type || "Exception")}: ${esc(truncateStr(ex.label, 120))} (+${formatMs(Number(ex.start_ms) || 0)})"></span>`;
       })
       .join("");
 
@@ -1250,7 +3001,7 @@
           </div>
           <div class="tl-track-cell" aria-hidden="true">
             <div class="tl-req-bar" title="Total ${formatMs(rawTotal)} · App ${formatMs(appMs)} · SQL ${formatMs(sqlSumMs)}">
-              ${reqSpanSegsHtml}${reqQuerySegsHtml}${reqMsgTicksHtml}
+              ${reqSpanSegsHtml}${reqViewSegsHtml}${reqCacheSegsHtml}${reqHttpSegsHtml}${reqQuerySegsHtml}${reqMsgTicksHtml}${reqExcTicksHtml}
             </div>
           </div>
           <div class="tl-timing mono">
@@ -1260,19 +3011,27 @@
         </div>
       </div>`;
 
+    const inlineDurationHtml = (left, width, durMs) => {
+      const barRightEdge = left + width;
+      if (barRightEdge <= 72) {
+        return `<span class="tl-inline-val mono after" data-left="${barRightEdge.toFixed(2)}">${formatMs(durMs)}</span>`;
+      }
+      if (left >= 28) {
+        return `<span class="tl-inline-val mono before" data-left="${left.toFixed(2)}">${formatMs(durMs)}</span>`;
+      }
+      return "";
+    };
+
     const rowsHtml = renderedEvents
       .map((ev) => {
         const startMs = Number(ev.start_ms) || 0;
         const durMs = Number(ev.duration_ms) || 0;
+        const isPoint = ev.kind === "message" || ev.kind === "exception";
         const rawLeft = hasPositiveScale ? clampPct((startMs / axisTotal) * 100) : 0;
-        const left = ev.kind === "message" ? rawLeft : Math.min(rawLeft, 99.2);
-        const width =
-          ev.kind === "message"
-            ? 0
-            : Math.min(
-                100 - left,
-                Math.max(0.5, hasPositiveScale ? (durMs / axisTotal) * 100 : 0.5),
-              );
+        const left = isPoint ? rawLeft : Math.min(rawLeft, 99.2);
+        const width = isPoint
+          ? 0
+          : Math.min(100 - left, Math.max(0.5, hasPositiveScale ? (durMs / axisTotal) * 100 : 0.5));
         const key = `${detail?.id || "req"}:${ev.order}`;
         const expanded = state.timelineExpandedKey === key;
         const depth =
@@ -1305,29 +3064,56 @@
           const locHint = shortLocation(resolved.location);
           if (locHint) subLabel = `<span class="tl-sub mono">${esc(locHint)}</span>`;
 
-          const barRightEdge = left + width;
-          let inlineVal = "";
-          if (barRightEdge <= 72) {
-            inlineVal = `<span class="tl-inline-val mono after" data-left="${barRightEdge.toFixed(2)}">${formatMs(durMs)}</span>`;
-          } else if (left >= 28) {
-            inlineVal = `<span class="tl-inline-val mono before" data-left="${left.toFixed(2)}">${formatMs(durMs)}</span>`;
-          }
           barHtml = `
             <span class="tl-bar ${tone}${ev.duplicate ? " dup" : ""}${isSlow ? " slow" : ""}" data-left="${left.toFixed(2)}" data-width="${width.toFixed(2)}"></span>
-            ${inlineVal}`;
+            ${inlineDurationHtml(left, width, durMs)}`;
         } else if (ev.kind === "span") {
           labelText = timelineShortLabel(ev);
-          kindTag = '<span class="tl-kind span">SPAN</span>';
-          const barRightEdge = left + width;
-          let inlineVal = "";
-          if (barRightEdge <= 72) {
-            inlineVal = `<span class="tl-inline-val mono after" data-left="${barRightEdge.toFixed(2)}">${formatMs(durMs)}</span>`;
-          } else if (left >= 28) {
-            inlineVal = `<span class="tl-inline-val mono before" data-left="${left.toFixed(2)}">${formatMs(durMs)}</span>`;
+          kindTag =
+            ev.source === "tracing"
+              ? '<span class="tl-kind span">TRACE</span>'
+              : '<span class="tl-kind span">SPAN</span>';
+          if (ev.target) {
+            subLabel = `<span class="tl-sub mono">${esc(ev.target)}</span>`;
           }
           barHtml = `
             <span class="tl-bar span" data-left="${left.toFixed(2)}" data-width="${width.toFixed(2)}"></span>
-            ${inlineVal}`;
+            ${inlineDurationHtml(left, width, durMs)}`;
+        } else if (ev.kind === "cache") {
+          labelText = timelineShortLabel(ev);
+          const tone = cacheOpTone(ev.operation);
+          kindTag = `<span class="tl-kind ${tone === "ok" ? "req" : tone}">CACHE</span>`;
+          if (ev.store) subLabel = `<span class="tl-sub mono">${esc(ev.store)}</span>`;
+          const barTone =
+            tone === "ok" ? "insert" : tone === "warn" ? "update" : tone === "info" ? "tx" : "span";
+          barHtml = `
+            <span class="tl-bar ${barTone}" data-left="${left.toFixed(2)}" data-width="${width.toFixed(2)}"></span>
+            ${inlineDurationHtml(left, width, durMs)}`;
+        } else if (ev.kind === "http") {
+          labelText = timelineShortLabel(ev);
+          const failed = Boolean(ev.error) || (typeof ev.status === "number" && ev.status >= 400);
+          kindTag = `<span class="tl-kind ${failed ? "err" : "info"}">HTTP</span>`;
+          if (typeof ev.status === "number") {
+            extraBadges += `<span class="tl-mini ${statusTone(ev.status) === "ok" ? "info" : statusTone(ev.status)}">${esc(ev.status)}</span>`;
+          } else if (ev.error) {
+            extraBadges += '<span class="tl-mini err">ERR</span>';
+          }
+          barHtml = `
+            <span class="tl-bar ${failed ? "delete" : "tx"}" data-left="${left.toFixed(2)}" data-width="${width.toFixed(2)}"></span>
+            ${inlineDurationHtml(left, width, durMs)}`;
+        } else if (ev.kind === "view") {
+          labelText = timelineShortLabel(ev);
+          kindTag = '<span class="tl-kind span">VIEW</span>';
+          if (ev.engine) subLabel = `<span class="tl-sub mono">${esc(ev.engine)}</span>`;
+          barHtml = `
+            <span class="tl-bar span" data-left="${left.toFixed(2)}" data-width="${width.toFixed(2)}"></span>
+            ${inlineDurationHtml(left, width, durMs)}`;
+        } else if (ev.kind === "exception") {
+          labelText = timelineShortLabel(ev);
+          kindTag = '<span class="tl-kind err">ERR</span>';
+          if (ev.error_type) subLabel = `<span class="tl-sub mono">${esc(ev.error_type)}</span>`;
+          const pinLeft = Math.max(1.2, Math.min(98.8, left));
+          barHtml = `<span class="tl-pin err" data-left="${pinLeft.toFixed(2)}"></span>`;
         } else {
           labelText = timelineShortLabel(ev);
           const lvl = messageTone(ev.level || "info") || "muted";
@@ -1342,7 +3128,7 @@
             : `Timeline #${ev.order}`;
         const tooltipLabel =
           ev.kind === "query" ? truncateStr(ev.sql || ev.label, 180) : truncateStr(ev.label, 180);
-        const rowTitle = `#${ev.order} ${tooltipLabel} · Start +${formatMs(startMs)}${ev.kind === "message" ? "" : ` · Duration ${formatMs(durMs)}`}`;
+        const rowTitle = `#${ev.order} ${tooltipLabel} · Start +${formatMs(startMs)}${isPoint ? "" : ` · Duration ${formatMs(durMs)}`}`;
 
         const detailHtml = expanded ? renderTimelineDetail(ev, ctx, detail) : "";
         const ariaControls = expanded ? ` aria-controls="tl-detail-${esc(ev.order)}"` : "";
@@ -1362,7 +3148,7 @@
               <span class="tl-track-cell" aria-hidden="true">${barHtml}</span>
               <span class="tl-timing mono">
                 <span class="tl-start">+${formatMs(startMs)}</span>
-                <span class="tl-dur">${ev.kind === "message" ? "event" : formatMs(durMs)}</span>
+                <span class="tl-dur">${isPoint ? (ev.kind === "exception" ? "error" : "event") : formatMs(durMs)}</span>
               </span>
             </button>
             ${detailHtml}
@@ -1424,15 +3210,422 @@
       </div>`;
   }
 
-  function renderGeneric(data) {
-    if (data && typeof data === "object" && !Array.isArray(data)) {
-      const entries = Object.entries(data).map(([k, v]) => [
-        k,
-        esc(typeof v === "object" ? JSON.stringify(v, null, 2) : v),
-      ]);
-      return `<table class="kv-table"><tbody>${kvRows(entries, true)}</tbody></table>`;
+  function renderExceptions(data) {
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const trunc = Number(data?.truncated_count) || 0;
+    if (!items.length) {
+      return '<div class="empty">No exceptions captured during this request.</div>';
     }
-    return `<pre class="json-pre mono">${esc(JSON.stringify(data, null, 2))}</pre>`;
+    const cardsHtml = items
+      .map((item) => {
+        const chain = Array.isArray(item?.chain) ? item.chain : [];
+        const chainHtml = chain.length
+          ? `<details class="lens-details" open>
+              <summary>Cause chain (${esc(chain.length)})</summary>
+              <ol class="exc-chain mono">${chain.map((c) => `<li>${esc(c)}</li>`).join("")}</ol>
+            </details>`
+          : "";
+        return `
+          <div class="q-row exc-card">
+            <div class="q-top">
+              <span class="badge ${statusTone(item?.status)} mono">${esc(item?.status ?? 500)}</span>
+              <span class="exc-type mono">${esc(item?.error_type || "Error")}</span>
+              <div class="q-meta">
+                ${typeof item?.offset_ms === "number" ? `<span class="badge mono">+${formatMs(item.offset_ms)}</span>` : ""}
+              </div>
+            </div>
+            <div class="exc-msg">${esc(item?.message || "(no message)")}</div>
+            ${item?.location ? `<div class="msg-loc mono">${renderLocation(item.location)}</div>` : ""}
+            ${chainHtml}
+          </div>`;
+      })
+      .join("");
+    return `
+      <div class="q-summary">
+        <div class="q-summary-left">
+          <span><strong>${esc(items.length)}</strong> ${items.length === 1 ? "exception" : "exceptions"}</span>
+          ${trunc > 0 ? `<span class="sep">·</span><span class="badge warn">${esc(trunc)} truncated</span>` : ""}
+        </div>
+      </div>
+      <div class="q-list">${cardsHtml}</div>`;
+  }
+
+  function estimateUtf8Bytes(str) {
+    return textEncoder ? textEncoder.encode(str).length : str.length;
+  }
+
+  function renderViews(data) {
+    const inertia = data?.inertia && typeof data.inertia === "object" ? data.inertia : null;
+    const templates = Array.isArray(data?.templates) ? data.templates : [];
+    const trunc = Number(data?.truncated_count) || 0;
+    if (!inertia && !templates.length) {
+      return '<div class="empty">No views or Inertia pages rendered during this request.</div>';
+    }
+
+    let html = "";
+    if (inertia) {
+      let payloadBytes = 0;
+      try {
+        payloadBytes = estimateUtf8Bytes(JSON.stringify(inertia));
+      } catch {}
+
+      const props = inertia.props && typeof inertia.props === "object" ? inertia.props : null;
+      const errors = !isEmptyValue(inertia.errors)
+        ? inertia.errors
+        : !isEmptyValue(props?.errors)
+          ? props.errors
+          : null;
+      const flash = !isEmptyValue(inertia.flash)
+        ? inertia.flash
+        : !isEmptyValue(props?.flash)
+          ? props.flash
+          : null;
+      const deferredProps = !isEmptyValue(inertia.deferredProps) ? inertia.deferredProps : null;
+      const propsCount = props ? Object.keys(props).length : 0;
+
+      const errorsCount = Array.isArray(errors)
+        ? errors.length
+        : typeof errors === "object" && errors !== null
+          ? Object.keys(errors).length
+          : 1;
+
+      html += `
+        <div class="req-section">
+          <div class="q-summary">
+            <div class="q-summary-left">
+              <span class="section-title">Inertia Page</span>
+              ${inertia.component ? `<span class="badge info mono">${esc(inertia.component)}</span>` : ""}
+              <span class="badge">${data?.is_inertia_xhr ? "XHR" : "Initial HTML"}</span>
+              ${inertia.url ? `<span class="mono muted">${esc(inertia.url)}</span>` : ""}
+              ${inertia.version ? `<span class="badge mono">v:${esc(truncateStr(inertia.version, 20))}</span>` : ""}
+              ${payloadBytes > 0 ? `<span class="badge mono">${esc(formatBytes(payloadBytes))}</span>` : ""}
+            </div>
+          </div>
+          <div class="q-list">
+            ${
+              errors
+                ? `<details class="lens-details details-err" open>
+                    <summary>Errors <span class="badge err">${esc(errorsCount)}</span></summary>
+                    <div class="details-body" tabindex="0">${renderJsonBlock(errors)}</div>
+                  </details>`
+                : ""
+            }
+            ${
+              flash
+                ? `<details class="lens-details" open>
+                    <summary>Flash</summary>
+                    <div class="details-body" tabindex="0">${renderJsonBlock(flash)}</div>
+                  </details>`
+                : ""
+            }
+            ${
+              props
+                ? `<details class="lens-details" open>
+                    <summary>Props <span class="badge mono">${esc(propsCount)}</span></summary>
+                    <div class="details-body" tabindex="0">${renderJsonBlock(props)}</div>
+                  </details>`
+                : ""
+            }
+            ${
+              deferredProps
+                ? `<details class="lens-details">
+                    <summary>Deferred Props</summary>
+                    <div class="details-body" tabindex="0">${renderJsonBlock(deferredProps)}</div>
+                  </details>`
+                : ""
+            }
+          </div>
+        </div>`;
+    }
+
+    if (templates.length) {
+      const rowsHtml = templates
+        .map(
+          (t) => `<tr>
+            <td class="mono">${esc(t?.name || "—")}</td>
+            <td><span class="badge">${esc(t?.engine || "template")}</span></td>
+            <td class="mono">${formatMs(Number(t?.duration_ms) || 0)}</td>
+            <td class="mono">+${formatMs(Number(t?.offset_ms) || 0)}</td>
+          </tr>`,
+        )
+        .join("");
+      html += `
+        <div class="req-section">
+          <div class="q-summary">
+            <div class="q-summary-left">
+              <span class="section-title">Templates (${esc(templates.length)})</span>
+              ${trunc > 0 ? `<span class="sep">·</span><span class="badge warn">${esc(trunc)} truncated</span>` : ""}
+            </div>
+          </div>
+          <div class="table-wrap"><table class="data-table">
+            <thead><tr><th>Template</th><th>Engine</th><th>Duration</th><th>Offset</th></tr></thead>
+            <tbody>${rowsHtml}</tbody>
+          </table></div>
+        </div>`;
+    }
+
+    return html;
+  }
+
+  function renderCacheRows(data) {
+    const events = Array.isArray(data?.events) ? data.events : [];
+    const needle = state.cacheFilter.trim().toLowerCase();
+    const filtered = events.filter((ev) => {
+      if (!needle) return true;
+      return (
+        String(ev?.operation || "")
+          .toLowerCase()
+          .includes(needle) ||
+        String(ev?.store || "")
+          .toLowerCase()
+          .includes(needle) ||
+        String(ev?.key || "")
+          .toLowerCase()
+          .includes(needle)
+      );
+    });
+    if (!filtered.length) {
+      return '<div class="empty">No cache operations match the current filter.</div>';
+    }
+    const visible = filtered.slice(0, MAX_RENDERED_CACHE);
+    const hiddenCount = filtered.length - visible.length;
+    const rows = visible
+      .map((ev) => {
+        const op = String(ev?.operation || "hit").toUpperCase();
+        const tone = cacheOpTone(ev?.operation);
+        const badgeTone = tone === "muted" ? "" : tone;
+        const keyDisplay = ev?.key ? esc(ev.key) : '<span class="muted">(all keys)</span>';
+        return `
+          <div class="q-row">
+            <div class="q-top">
+              <span class="badge ${badgeTone}">${esc(op)}</span>
+              <span class="badge mono">${esc(ev?.store || "default")}</span>
+              <span class="msg-text mono">${keyDisplay}</span>
+              <div class="q-meta">
+                ${ev?.ttl_seconds != null ? `<span class="badge mono">TTL ${esc(ev.ttl_seconds)}s</span>` : ""}
+                <span class="badge mono">${formatMs(Number(ev?.duration_ms) || 0)}</span>
+                ${typeof ev?.offset_ms === "number" ? `<span class="badge mono">+${formatMs(ev.offset_ms)}</span>` : ""}
+              </div>
+            </div>
+          </div>`;
+      })
+      .join("");
+    const footer =
+      hiddenCount > 0
+        ? `<div class="empty">Showing first ${visible.length} of ${filtered.length} cache operations.</div>`
+        : "";
+    return rows + footer;
+  }
+
+  function renderCache(data) {
+    const events = Array.isArray(data?.events) ? data.events : [];
+    if (!events.length) {
+      return '<div class="empty">No cache operations recorded during this request.</div>';
+    }
+    const hits = Number(data?.hits) || 0;
+    const misses = Number(data?.misses) || 0;
+    const writes = Number(data?.writes) || 0;
+    const forgets = Number(data?.forgets) || 0;
+    const flushes = Number(data?.flushes) || 0;
+    const trunc = Number(data?.truncated_count) || 0;
+    const hitRate = typeof data?.hit_rate_pct === "number" ? data.hit_rate_pct : null;
+    const hitTone = hitRate === null ? "" : hitRate >= 80 ? "ok" : hitRate < 50 ? "warn" : "info";
+
+    return `
+      <div class="q-summary">
+        <div class="q-summary-left">
+          ${hitRate !== null ? `<span class="badge ${hitTone} mono">${esc(hitRate.toFixed(1))}% hit rate</span><span class="sep">·</span>` : ""}
+          <span><strong>${esc(hits)}</strong> hits</span>
+          <span class="sep">·</span>
+          <span><strong>${esc(misses)}</strong> misses</span>
+          <span class="sep">·</span>
+          <span><strong>${esc(writes)}</strong> writes</span>
+          ${forgets > 0 ? `<span class="sep">·</span><span><strong>${esc(forgets)}</strong> forgets</span>` : ""}
+          ${flushes > 0 ? `<span class="sep">·</span><span><strong>${esc(flushes)}</strong> flushes</span>` : ""}
+          <span class="sep">·</span>
+          <span>Total: <strong class="mono">${formatMs(Number(data?.total_ms) || 0)}</strong></span>
+          ${trunc > 0 ? `<span class="sep">·</span><span class="badge warn">${esc(trunc)} truncated</span>` : ""}
+        </div>
+        <input class="filter-input" data-action="filter-cache" type="search" placeholder="Filter cache key, store, op…" value="${esc(state.cacheFilter)}" aria-label="Filter cache operations" />
+      </div>
+      <div class="q-list" id="cache-list">${renderCacheRows(data)}</div>`;
+  }
+
+  function renderHttpClient(data) {
+    const calls = Array.isArray(data?.requests) ? data.requests : [];
+    if (!calls.length) {
+      return '<div class="empty">No outbound HTTP requests recorded during this request.</div>';
+    }
+    const failed = Number(data?.failed_count) || 0;
+    const trunc = Number(data?.truncated_count) || 0;
+    const visible = calls.slice(0, MAX_RENDERED_HTTP);
+    const hiddenCount = calls.length - visible.length;
+    const rowsHtml = visible
+      .map((call) => {
+        const hasStatus = typeof call?.status === "number";
+        const isErr = Boolean(call?.error) || (hasStatus && call.status >= 400);
+        return `
+          <div class="q-row ${isErr ? "msg-row-err" : ""}">
+            <div class="q-top">
+              <span class="badge info mono">${esc(call?.method || "GET")}</span>
+              ${
+                hasStatus
+                  ? `<span class="badge ${statusTone(call.status)} mono">${esc(call.status)}</span>`
+                  : '<span class="badge err">ERR</span>'
+              }
+              <span class="msg-text mono">${esc(call?.url || "")}</span>
+              <div class="q-meta">
+                <span class="badge mono">${formatMs(Number(call?.duration_ms) || 0)}</span>
+                ${typeof call?.offset_ms === "number" ? `<span class="badge mono">+${formatMs(call.offset_ms)}</span>` : ""}
+              </div>
+            </div>
+            ${call?.error ? `<div class="err-box http-err mono">${esc(call.error)}</div>` : ""}
+          </div>`;
+      })
+      .join("");
+    const footer =
+      hiddenCount > 0
+        ? `<div class="empty">Showing first ${visible.length} of ${calls.length} outbound HTTP requests.</div>`
+        : "";
+
+    return `
+      <div class="q-summary">
+        <div class="q-summary-left">
+          <span><strong>${esc(calls.length)}</strong> ${calls.length === 1 ? "request" : "requests"}</span>
+          ${failed > 0 ? `<span class="sep">·</span><span class="badge err">${esc(failed)} failed</span>` : ""}
+          <span class="sep">·</span>
+          <span>Total: <strong class="mono">${formatMs(Number(data?.total_ms) || 0)}</strong></span>
+          ${trunc > 0 ? `<span class="sep">·</span><span class="badge warn">${esc(trunc)} truncated</span>` : ""}
+        </div>
+      </div>
+      <div class="q-list">${rowsHtml}${footer}</div>`;
+  }
+
+  function renderSession(data) {
+    const attrs = objectEntries(data?.attributes);
+    if (!data?.has_session && !attrs.length) {
+      return '<div class="empty">No session active for this request.</div>';
+    }
+
+    const renderSessionCard = (title, value, extraClass = "") => {
+      if (isEmptyValue(value)) return "";
+      return `<div class="session-card ${extraClass}"><div class="section-title">${esc(title)}</div>${renderObjectOrJson(value)}</div>`;
+    };
+
+    return `
+      <div class="q-summary">
+        <div class="q-summary-left">
+          <span>Session ID: <strong class="mono">${esc(data?.id || "—")}</strong></span>
+          <span class="sep">·</span>
+          <span><strong>${esc(attrs.length)}</strong> ${attrs.length === 1 ? "attribute" : "attributes"}</span>
+        </div>
+      </div>
+      ${renderSessionCard("Validation Errors", data?.errors, "session-err")}
+      ${renderSessionCard("Flash Data", data?.flash, "session-info")}
+      ${renderSessionCard("Old Input", data?.old_input)}
+      <div class="req-section">
+        <div class="section-title">Attributes</div>
+        <table class="kv-table"><tbody>${kvRows(
+          attrs.map(([k, v]) => [k, renderValueCell(v)]),
+          true,
+        )}</tbody></table>
+      </div>`;
+  }
+
+  function renderAuth(data) {
+    const authed = Boolean(data?.authenticated);
+    const user = data?.user;
+    const headerHtml = `
+      <div class="q-summary">
+        <div class="q-summary-left">
+          ${authed ? '<span class="badge ok">Authenticated</span>' : '<span class="badge">Guest</span>'}
+          ${data?.user_label ? `<strong class="mono">${esc(data.user_label)}</strong>` : !authed ? '<span class="muted">No authenticated user on this request.</span>' : ""}
+        </div>
+      </div>`;
+
+    if (!user || isEmptyValue(user)) {
+      return `${headerHtml}${authed ? '<div class="empty">No additional user attributes captured.</div>' : ""}`;
+    }
+
+    return `${headerHtml}${renderObjectOrJson(user)}`;
+  }
+
+  function renderMail(data) {
+    const items = Array.isArray(data?.items) ? data.items : [];
+    if (!items.length) {
+      return '<div class="empty">No outbound emails or SMS messages captured during this request.</div>';
+    }
+    const mailCount = Number(data?.mail_count) || 0;
+    const smsCount = Number(data?.sms_count) || 0;
+    const trunc = Number(data?.truncated_count) || 0;
+
+    const cardsHtml = items
+      .map((item) => {
+        const isSms = String(item?.kind || "mail").toLowerCase() === "sms";
+        const addrRows = [
+          item?.from ? ["From", esc(item.from)] : null,
+          item?.to ? ["To", esc(item.to)] : null,
+          item?.cc ? ["CC", esc(item.cc)] : null,
+          item?.bcc ? ["BCC", esc(item.bcc)] : null,
+        ].filter(Boolean);
+        const attCount = Number(item?.attachments) || 0;
+
+        return `
+          <div class="q-row">
+            <div class="q-top">
+              <span class="badge ${isSms ? "warn" : "info"}">${isSms ? "SMS" : "MAIL"}</span>
+              <strong class="msg-text">${esc(item?.subject || (isSms ? "SMS Message" : "(no subject)"))}</strong>
+              <div class="q-meta">
+                ${attCount > 0 ? `<span class="badge">${esc(attCount)} ${attCount === 1 ? "attachment" : "attachments"}</span>` : ""}
+                ${typeof item?.offset_ms === "number" ? `<span class="badge mono">+${formatMs(item.offset_ms)}</span>` : ""}
+              </div>
+            </div>
+            ${addrRows.length ? `<table class="kv-table mail-kv"><tbody>${kvRows(addrRows)}</tbody></table>` : ""}
+            ${
+              item?.text_preview
+                ? `<details class="lens-details" open>
+                    <summary>Text Preview</summary>
+                    <div class="details-body" tabindex="0"><pre class="json-pre mono">${esc(item.text_preview)}</pre></div>
+                  </details>`
+                : ""
+            }
+            ${
+              item?.html_preview
+                ? `<details class="lens-details">
+                    <summary>HTML Source Preview</summary>
+                    <div class="details-body" tabindex="0"><pre class="json-pre mono">${esc(item.html_preview)}</pre></div>
+                  </details>`
+                : ""
+            }
+          </div>`;
+      })
+      .join("");
+
+    return `
+      <div class="q-summary">
+        <div class="q-summary-left">
+          <span><strong>${esc(mailCount)}</strong> ${mailCount === 1 ? "email" : "emails"}</span>
+          <span class="sep">·</span>
+          <span><strong>${esc(smsCount)}</strong> SMS</span>
+          ${trunc > 0 ? `<span class="sep">·</span><span class="badge warn">${esc(trunc)} truncated</span>` : ""}
+        </div>
+      </div>
+      <div class="q-list">${cardsHtml}</div>`;
+  }
+
+  function renderContext(data) {
+    const entries = objectEntries(data?.values);
+    if (!entries.length) {
+      return '<div class="empty">No Laravel Context values set during this request.</div>';
+    }
+    return `<table class="kv-table"><tbody>${kvRows(
+      entries.map(([k, v]) => [k, renderValueCell(v)]),
+      true,
+    )}</tbody></table>`;
+  }
+
+  function renderGeneric(data) {
+    return renderObjectOrJson(data);
   }
 
   const RENDERERS = new Map([
@@ -1441,6 +3634,14 @@
     ["request", renderRequest],
     ["messages", renderMessages],
     ["timeline", renderTimeline],
+    ["exceptions", renderExceptions],
+    ["views", renderViews],
+    ["cache", renderCache],
+    ["http_client", renderHttpClient],
+    ["session", renderSession],
+    ["auth", renderAuth],
+    ["mail", renderMail],
+    ["context", renderContext],
   ]);
 
   function themeCss(dark) {
@@ -1458,6 +3659,7 @@
           --lens-span-bg: rgba(167,139,250,0.16); --lens-span-fg: #c4b5fd;
           --lens-accent-bg: rgba(249,115,22,0.16);
           --lens-grid-line: rgba(255,255,255,0.06);
+          --lens-sql-kw: #93c5fd; --lens-sql-str: #86efac; --lens-sql-num: #fcd34d; --lens-sql-cmt: #8e8e98; --lens-sql-param: #fb923c;
         }`
       : `:host {
           color-scheme: light;
@@ -1472,6 +3674,7 @@
           --lens-span-bg: rgba(124,58,237,0.12); --lens-span-fg: #6d28d9;
           --lens-accent-bg: rgba(234,88,12,0.12);
           --lens-grid-line: rgba(24,24,27,0.07);
+          --lens-sql-kw: #1d4ed8; --lens-sql-str: #15803d; --lens-sql-num: #b45309; --lens-sql-cmt: #71717a; --lens-sql-param: #c2410c;
         }`;
   }
 
@@ -1486,10 +3689,13 @@
     .shell { background: var(--lens-bg); border-top: 1px solid var(--lens-border-float); box-shadow: var(--lens-shadow-bar); }
     .resizer { height: 6px; cursor: ns-resize; background: transparent; touch-action: none; }
     .resizer:hover, .resizer:focus-visible { background: var(--lens-accent); opacity: 0.45; outline: none; }
-    .bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 36px; padding: 0 10px; background: var(--lens-bg-bar); border-bottom: 1px solid transparent; }
-    .shell.open .bar { border-bottom-color: var(--lens-border); }
-    .bar-left { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
+    .bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 34px; padding: 0 10px; background: var(--lens-bg-bar); }
+    .tabbar { display: flex; align-items: center; height: 32px; padding: 0 10px; background: var(--lens-bg-bar); border-top: 1px solid var(--lens-border); border-bottom: 1px solid transparent; }
+    .shell.open .tabbar { border-bottom-color: var(--lens-border); }
+    .bar-left { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+    .bar-left::-webkit-scrollbar { display: none; }
     .bar-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; min-width: 0; }
+    #pills { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
     .brand { appearance: none; border: none; background: transparent; display: inline-flex; align-items: center; gap: 6px; font: inherit; font-weight: 600; color: var(--lens-fg); padding: 4px; border-radius: 6px; cursor: pointer; flex-shrink: 0; }
     .brand:hover { background: var(--lens-bg-hover); }
     .dot { width: 8px; height: 8px; border-radius: 999px; background: var(--lens-accent); display: inline-block; flex-shrink: 0; }
@@ -1497,7 +3703,8 @@
     .tabs::-webkit-scrollbar { display: none; }
     .tab { appearance: none; border: none; background: transparent; color: var(--lens-fg-muted); font: inherit; font-weight: 500; padding: 4px 8px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; flex-shrink: 0; }
     .tab:hover, .tab.active { background: var(--lens-bg-hover); color: var(--lens-fg); }
-    .tab:focus-visible, .icon-btn:focus-visible, .badge-btn:focus-visible, .copy-btn:focus-visible, .seg-btn:focus-visible, .tl-detail .q-sql:focus-visible { outline: 2px solid var(--lens-accent); outline-offset: -1px; }
+    .shell.open .tab.active { box-shadow: inset 0 -2px 0 var(--lens-accent); border-radius: 6px 6px 2px 2px; }
+    .tab:focus-visible, .icon-btn:focus-visible, .badge-btn:focus-visible, .copy-btn:focus-visible, .seg-btn:focus-visible, .tl-detail .q-sql:focus-visible, .details-body:focus-visible, .brand:focus-visible, .mini-btn:focus-visible, .select:focus-visible, .lens-details summary:focus-visible, .pill-btn:focus-visible, .loc-link:focus-visible { outline: 2px solid var(--lens-accent); outline-offset: -1px; }
     .tab-count { font-size: 10px; padding: 0 5px; border-radius: 999px; background: var(--lens-bg-muted); color: var(--lens-fg-muted); font-variant-numeric: tabular-nums; }
     .tab-count.warn { background: var(--lens-warn-bg); color: var(--lens-warn-fg); }
     .tab-count.err { background: var(--lens-err-bg); color: var(--lens-err-fg); }
@@ -1509,7 +3716,7 @@
     .icon-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; height: 24px; border: 1px solid var(--lens-border); background: var(--lens-bg-muted); color: var(--lens-fg-muted); border-radius: 6px; padding: 0 8px; font: inherit; font-size: 11px; cursor: pointer; flex-shrink: 0; }
     .icon-btn:hover { background: var(--lens-bg-hover); color: var(--lens-fg); }
     .icon-btn.active { border-color: var(--lens-accent); color: var(--lens-accent-fg); }
-    .panel { overflow: auto; overscroll-behavior: contain; padding: 10px 12px; background: var(--lens-bg); max-height: calc(100dvh - 48px); }
+    .panel { overflow: auto; overscroll-behavior: contain; padding: 10px 12px; background: var(--lens-bg); max-height: calc(100dvh - 82px); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
     .empty { color: var(--lens-fg-muted); padding: 20px 8px; text-align: center; }
     .err-box { border: 1px solid var(--lens-err-fg); background: var(--lens-err-bg); color: var(--lens-err-fg); border-radius: 8px; padding: 10px 12px; }
@@ -1525,8 +3732,9 @@
     .q-list { display: flex; flex-direction: column; gap: 6px; }
     .q-row { border: 1px solid var(--lens-border); border-radius: 8px; padding: 8px 10px; background: var(--lens-bg-bar); transition: border-color 200ms ease, box-shadow 200ms ease; }
     .q-row.q-dup { border-color: var(--lens-warn-fg); }
-    .q-run.q-highlight { box-shadow: 0 0 0 2px var(--lens-accent-bg); }
+    .q-run.q-highlight { background: var(--lens-accent-bg); box-shadow: inset 0 0 0 1px var(--lens-accent); }
     .q-row.q-highlight { border-color: var(--lens-accent); box-shadow: 0 0 0 2px var(--lens-accent-bg); }
+    .q-row:focus-visible, .q-run:focus-visible { outline: 2px solid var(--lens-accent); outline-offset: -1px; }
     .q-group { --grp-fg: var(--lens-err-fg); --grp-bg: var(--lens-err-bg); --grp-strong: var(--lens-err-strong); --ease: cubic-bezier(0.2, 0.8, 0.2, 1); border: 1px solid var(--lens-border); border-radius: 8px; background: var(--lens-bg-bar); overflow: clip; transition: border-color 0.15s, background 0.15s; }
     .q-group.dup { --grp-fg: var(--lens-warn-fg); --grp-bg: var(--lens-warn-bg); --grp-strong: var(--lens-warn-strong); }
     .q-group:hover, .q-group.open { border-color: color-mix(in srgb, var(--grp-fg) 55%, var(--lens-border)); }
@@ -1552,7 +3760,7 @@
     .q-group.open .q-runs { grid-template-rows: 1fr; visibility: visible; transition: grid-template-rows 0.25s var(--ease), visibility 0s; }
     .q-runs-clip { overflow: hidden; min-height: 0; }
     .q-runs-panel { padding: 2px 12px 6px 64px; border-top: 1px solid var(--lens-border); }
-    .q-run { border-radius: 6px; transition: box-shadow 200ms ease; display: flex; align-items: center; gap: 12px; padding: 6px 0; opacity: 0; transform: translateY(-4px); transition: opacity 0.2s var(--ease), transform 0.2s var(--ease); }
+    .q-run { border-radius: 6px; display: flex; align-items: center; gap: 12px; padding: 6px 0; opacity: 0; transform: translateY(-4px); transition: opacity 0.2s var(--ease), transform 0.2s var(--ease), box-shadow 200ms ease; }
     .q-group.open .q-run { opacity: 1; transform: none; }
     .q-group.open .q-run:nth-child(2) { transition-delay: 0.03s; }
     .q-group.open .q-run:nth-child(3) { transition-delay: 0.06s; }
@@ -1583,7 +3791,6 @@
       .q-run-main { flex-basis: calc(100% - 32px); }
       .q-bar { flex: 1; width: auto; }
     }
-    @media (prefers-reduced-motion: reduce) { .q-group, .q-group * { transition: none !important; } }
     .q-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; }
     .q-idx { color: var(--lens-fg-muted); font-size: 11px; min-width: 18px; }
     .q-sql { flex: 1; min-width: 180px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; color: var(--lens-fg); white-space: pre-wrap; word-break: break-word; }
@@ -1598,6 +3805,8 @@
     .badge.info { background: var(--lens-info-bg); color: var(--lens-info-fg); }
     .copy-btn { appearance: none; border: 1px solid var(--lens-border); background: transparent; color: var(--lens-fg-muted); border-radius: 5px; padding: 1px 6px; font: inherit; font-size: 11px; cursor: pointer; }
     .copy-btn:hover { background: var(--lens-bg-hover); color: var(--lens-fg); }
+    .copy-btn.active { border-color: var(--lens-accent); color: var(--lens-accent-fg); }
+    .copy-btn:disabled, .pill-btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .kv-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
     .kv-table th, .kv-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--lens-border); vertical-align: top; overflow-wrap: anywhere; }
     .kv-table th { width: 30%; max-width: 220px; color: var(--lens-fg-muted); font-weight: 500; }
@@ -1710,10 +3919,67 @@
     .msg-ctx .msg-field-key { color: var(--lens-info-fg); opacity: 0.78; }
     .msg-loc { margin-top: 4px; font-size: 11px; color: var(--lens-fg-muted); overflow-wrap: anywhere; }
     .json-pre { margin: 0; white-space: pre-wrap; word-break: break-word; color: var(--lens-fg); }
-    @media (prefers-reduced-motion: reduce) { .mini-btn, .q-row, .seg-btn, .tl-row-event { transition: none; } }
+    .tab.tab-empty { opacity: 0.84; }
+    .tab:hover, .tab.active { opacity: 1; }
+    .pill-btn { appearance: none; border: 1px solid var(--lens-border); cursor: pointer; font: inherit; font-size: 11px; color: var(--lens-info-fg); background: var(--lens-info-bg); }
+    .pill-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--lens-info-fg) 20%, transparent); }
+    .pill-env { text-transform: uppercase; letter-spacing: 0.03em; font-size: 10px; font-weight: 600; }
+    .history-filter-input { width: 136px; flex-shrink: 0; }
+    .muted { color: var(--lens-fg-muted); }
+    .q-summary-right { display: flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; }
+    .q-summary-right .filter-input { min-width: 0; flex: 1 1 140px; }
+    .q-row.q-slow { border-color: var(--lens-err-fg); }
+    .q-runs-actions { display: flex; align-items: center; gap: 5px; }
+    .sql-kw { color: var(--lens-sql-kw); font-weight: 600; }
+    .sql-str { color: var(--lens-sql-str); }
+    .sql-num { color: var(--lens-sql-num); }
+    .sql-cmt { color: var(--lens-sql-cmt); font-style: italic; }
+    .sql-param { color: var(--lens-sql-param); font-weight: 600; }
+    .loc-link { color: var(--lens-info-fg); text-decoration: none; border-radius: 3px; }
+    .loc-link:hover { text-decoration: underline; }
+    .explain-box { margin-top: 8px; border: 1px solid var(--lens-border-float); border-radius: 6px; background: var(--lens-bg); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+    .explain-err { border-color: var(--lens-err-fg); background: var(--lens-err-bg); }
+    .explain-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .explain-head-left { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .explain-title { font-weight: 600; font-size: 11px; color: var(--lens-fg); text-transform: uppercase; letter-spacing: 0.04em; }
+    .explain-msg { color: var(--lens-err-fg); font-size: 11.5px; }
+    .explain-warnings { display: flex; flex-direction: column; gap: 4px; }
+    .explain-warn-item { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--lens-warn-fg); }
+    .explain-note { font-size: 11px; color: var(--lens-fg-muted); }
+    .explain-row-warn td { background: var(--lens-warn-bg); color: var(--lens-warn-fg); }
+    .table-wrap { overflow-x: auto; }
+    .data-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+    .data-table th, .data-table td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--lens-border); vertical-align: top; overflow-wrap: anywhere; }
+    .data-table th { color: var(--lens-fg-muted); font-weight: 600; background: var(--lens-bg-muted); white-space: nowrap; }
+    .route-actions { display: flex; justify-content: flex-end; margin-bottom: 6px; }
+    .routes-browser { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--lens-border); }
+    .route-current td { background: var(--lens-accent-bg); }
+    .chip-list { display: flex; flex-wrap: wrap; gap: 4px; }
+    .redirect-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; margin-bottom: 8px; border-radius: 7px; border: 1px solid var(--lens-info-fg); background: var(--lens-info-bg); color: var(--lens-info-fg); }
+    .redirect-out { border-color: var(--lens-warn-fg); background: var(--lens-warn-bg); color: var(--lens-warn-fg); }
+    .req-section { margin-bottom: 12px; }
+    .exc-card { border-color: var(--lens-err-fg); }
+    .exc-type { font-weight: 600; color: var(--lens-err-fg); flex: 1; overflow-wrap: anywhere; }
+    .exc-msg { margin-top: 5px; color: var(--lens-fg); white-space: pre-wrap; overflow-wrap: anywhere; }
+    .exc-chain { margin: 6px 0 0; padding-left: 20px; color: var(--lens-fg-muted); font-size: 11px; display: flex; flex-direction: column; gap: 3px; }
+    .lens-details { border: 1px solid var(--lens-border); border-radius: 6px; background: var(--lens-bg); padding: 6px 8px; margin-top: 6px; }
+    .lens-details summary { cursor: pointer; font-weight: 600; color: var(--lens-fg); display: flex; align-items: center; gap: 6px; list-style: none; }
+    .lens-details summary::-webkit-details-marker { display: none; }
+    .lens-details summary::before { content: "▸"; color: var(--lens-fg-muted); font-size: 10px; }
+    .lens-details[open] summary::before { content: "▾"; }
+    .details-err { border-color: var(--lens-err-fg); background: var(--lens-err-bg); }
+    .details-body { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--lens-border); max-height: 280px; overflow: auto; }
+    .session-card { border: 1px solid var(--lens-border); border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; background: var(--lens-bg-bar); }
+    .session-err { border-color: var(--lens-err-fg); background: var(--lens-err-bg); }
+    .session-info { border-color: var(--lens-info-fg); background: var(--lens-info-bg); }
+    .http-err { margin-top: 6px; padding: 6px 8px; font-size: 11px; }
+    .mail-kv { margin-top: 6px; }
+    @media (prefers-reduced-motion: reduce) { .mini-btn, .q-row, .seg-btn, .tl-row-event { transition: none; } .q-group, .q-group * { transition: none !important; } }
+    @media (max-width: 1180px) { .pill-user, .pill-size, .pill-env { display: none; } }
     @media (max-width: 960px) { .pill { display: none; } }
-    @media (max-width: 720px) { .split { grid-template-columns: 1fr; } .select { max-width: 150px; } .tl-ruler, .tl-row { grid-template-columns: minmax(120px, 160px) 1fr 68px; gap: 6px; } .tl-start, .tl-sub, .tl-tick.q1, .tl-tick.q3 { display: none; } .tl-text.has-sub { max-width: none; } .tl-name { --tl-indent: 8px; } }
-    @media (max-width: 520px) { .brand-label { display: none; } .select { max-width: 110px; } .tl-inline-val, .tl-tick.q2 { display: none; } }
+    @media (max-width: 720px) { .split { grid-template-columns: 1fr; } .select { max-width: 150px; } .history-filter-input { width: 100px; } .tl-ruler, .tl-row { grid-template-columns: minmax(120px, 160px) 1fr 68px; gap: 6px; } .tl-start, .tl-sub, .tl-tick.q1, .tl-tick.q3 { display: none; } .tl-text.has-sub { max-width: none; } .tl-name { --tl-indent: 8px; } }
+    @media (max-width: 640px) { #copy-ai-btn, #export-json-btn, #pin-btn { display: none; } }
+    @media (max-width: 520px) { .brand-label { display: none; } .history-filter-input { width: 76px; } .select { max-width: 84px; } .tl-inline-val, .tl-tick.q2 { display: none; } }
   `;
 
   const supportsAdopted =
@@ -1731,9 +3997,9 @@
   } else {
     themeStyleEl = document.createElement("style");
     const baseStyleEl = document.createElement("style");
-    if (scriptNonce) {
-      themeStyleEl.setAttribute("nonce", scriptNonce);
-      baseStyleEl.setAttribute("nonce", scriptNonce);
+    if (styleNonce) {
+      themeStyleEl.setAttribute("nonce", styleNonce);
+      baseStyleEl.setAttribute("nonce", styleNonce);
     }
     baseStyleEl.textContent = BASE_CSS;
     shadow.append(themeStyleEl, baseStyleEl);
@@ -1742,21 +4008,27 @@
   const wrapper = document.createElement("div");
   wrapper.innerHTML = `
     <button type="button" class="mini-btn" id="restore-btn" title="Restore Lens (Alt+Shift+L)" aria-label="Restore Lens" hidden></button>
-    <div class="shell" id="shell" hidden>
-      <div class="resizer" id="resizer" role="separator" aria-orientation="horizontal" aria-label="Resize Lens panel" tabindex="0" hidden></div>
+    <div class="shell" id="shell" role="region" aria-label="Laravel Rust Lens" hidden>
+      <div class="resizer" id="resizer" role="separator" aria-orientation="horizontal" aria-label="Resize Lens panel" aria-valuemin="160" aria-valuemax="600" aria-valuenow="280" tabindex="0" hidden></div>
       <div class="bar">
         <div class="bar-left">
-          <button type="button" class="brand" data-action="toggle-open" title="Toggle Lens (Alt+Shift+L)"><span class="dot"></span><span class="brand-label">Lens</span></button>
-          <div class="tabs" id="tabs" role="tablist" aria-label="Lens collectors"></div>
+          <button type="button" class="brand" id="brand-btn" data-action="toggle-open" title="Toggle Lens (Alt+Shift+L)" aria-label="Toggle Laravel Rust Lens" aria-expanded="false"><span class="dot"></span><span class="brand-label">Lens</span></button>
+          <div id="pills"></div>
         </div>
         <div class="bar-right">
-          <div class="bar-right" id="pills"></div>
+          <button type="button" class="icon-btn" id="history-filter-btn" data-action="toggle-history-filter" title="Filter captured requests" aria-label="Filter captured requests" aria-expanded="false" aria-controls="history-filter-input" hidden><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg></button>
+          <input type="search" class="filter-input history-filter-input" id="history-filter-input" data-action="filter-history" placeholder="Filter GET, 5xx, /path…" aria-label="Filter request history" hidden />
           <select class="select mono" id="req-select" aria-label="Select captured request" hidden></select>
           <button type="button" class="icon-btn" id="pin-btn" data-action="toggle-pin" title="Pin selected request (pause auto-follow)" aria-label="Pin selected request" aria-pressed="false" hidden>Pin</button>
+          <button type="button" class="icon-btn" id="copy-ai-btn" data-action="copy-ai" title="Copy Markdown diagnostic report for AI / GitHub issues" aria-live="polite" hidden>Copy AI</button>
+          <button type="button" class="icon-btn" id="export-json-btn" data-action="export-json" title="Download request profile as JSON" hidden>JSON</button>
           <button type="button" class="icon-btn" data-action="clear" title="Clear request history">Clear</button>
           <button type="button" class="icon-btn" id="toggle-btn" data-action="toggle-open" aria-label="Expand Lens" aria-expanded="false">▲</button>
           <button type="button" class="icon-btn" data-action="minimize" title="Minimize to bottom-left corner" aria-label="Minimize Lens">↙</button>
         </div>
+      </div>
+      <div class="tabbar">
+        <div class="tabs" id="tabs" role="tablist" aria-label="Lens collectors"></div>
       </div>
       <div class="panel" id="panel" role="tabpanel" hidden></div>
     </div>
@@ -1767,13 +4039,364 @@
     restore: shadow.getElementById("restore-btn"),
     shell: shadow.getElementById("shell"),
     resizer: shadow.getElementById("resizer"),
+    brandBtn: shadow.getElementById("brand-btn"),
     tabs: shadow.getElementById("tabs"),
     pills: shadow.getElementById("pills"),
+    historyFilterBtn: shadow.getElementById("history-filter-btn"),
+    historyFilterInput: shadow.getElementById("history-filter-input"),
     select: shadow.getElementById("req-select"),
     pinBtn: shadow.getElementById("pin-btn"),
+    copyAiBtn: shadow.getElementById("copy-ai-btn"),
+    exportJsonBtn: shadow.getElementById("export-json-btn"),
     toggleBtn: shadow.getElementById("toggle-btn"),
     panel: shadow.getElementById("panel"),
   };
+
+  function matchesHistoryFilter(r, rawFilter) {
+    const tokens = String(rawFilter || "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (!tokens.length) return true;
+    const statusNum = Number(r?.status) || 0;
+    const haystack =
+      `${r?.method || ""} ${r?.path || ""}${r?.query_string ? `?${r.query_string}` : ""} ${statusNum} ${r?.inertia_component || ""}`.toLowerCase();
+    return tokens.every((tok) => {
+      if (/^[1-5]xx$/.test(tok)) {
+        return Math.floor(statusNum / 100) === Number(tok[0]);
+      }
+      if (/^\d{3}$/.test(tok)) {
+        return String(statusNum) === tok;
+      }
+      return haystack.includes(tok);
+    });
+  }
+
+  function buildMetaTooltip(meta) {
+    if (!meta || typeof meta !== "object") return "";
+    const parts = [];
+    if (meta.laravel_version) parts.push(`Laravel ${meta.laravel_version}`);
+    if (meta.lens_version) parts.push(`Lens ${meta.lens_version}`);
+    if (typeof meta.app_debug === "boolean") parts.push(`debug: ${meta.app_debug ? "on" : "off"}`);
+    if (typeof meta.active_requests === "number") parts.push(`active: ${meta.active_requests}`);
+    if (typeof meta.memory_rss_bytes === "number" && meta.memory_rss_bytes > 0) {
+      parts.push(`RSS: ${formatBytes(meta.memory_rss_bytes)}`);
+    }
+    if (typeof meta.uptime_secs === "number") parts.push(`up: ${formatUptime(meta.uptime_secs)}`);
+    return parts.join(" · ");
+  }
+
+  function flashButtonLabel(btn, nextLabel, restoreLabel) {
+    btn.textContent = nextLabel;
+    const prevTimer = copyTimers.get(btn);
+    if (prevTimer) clearTimeout(prevTimer);
+    copyTimers.set(
+      btn,
+      setTimeout(() => {
+        btn.textContent = restoreLabel;
+      }, 1200),
+    );
+  }
+
+  function mdInlineText(value) {
+    return String(value ?? "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/[\\`[\]<>]/g, "\\$&");
+  }
+
+  function mdInlineCode(value) {
+    const text = String(value ?? "")
+      .replace(/[\r\n]+/g, " ")
+      .trim();
+    let longest = 0;
+    for (const m of text.matchAll(/`+/g)) {
+      if (m[0].length > longest) longest = m[0].length;
+    }
+    const fence = "`".repeat(longest + 1);
+    const needsPad = text.startsWith("`") || text.endsWith("`");
+    return needsPad ? `${fence} ${text} ${fence}` : `${fence}${text}${fence}`;
+  }
+
+  function buildAiReport(summary, detail) {
+    const req = detail || summary || {};
+    const qs = req.query_string ? `?${mdInlineText(req.query_string)}` : "";
+    const lines = [
+      `# Lens Request Report: ${mdInlineText(req.method || "GET")} ${mdInlineText(req.path || "/")}${qs}`,
+      "",
+    ];
+
+    const col = (id) => detail?.collectors?.find((c) => c.id === id)?.data || null;
+    const route = col("route");
+    const requestData = col("request");
+    const exceptions = col("exceptions");
+    const queries = col("queries");
+    const cache = col("cache");
+    const http = col("http_client");
+    const messages = col("messages");
+
+    lines.push("## Overview");
+    lines.push(`- **Status:** ${req.status ?? "—"}`);
+    lines.push(`- **Duration:** ${formatMs(Number(req.duration_ms) || 0)}`);
+    const respBytes =
+      Number(requestData?.response_bytes) ||
+      Number(detail?.response_bytes) ||
+      Number(summary?.response_bytes) ||
+      0;
+    if (respBytes > 0) {
+      lines.push(`- **Response Size:** ${formatBytes(respBytes)}`);
+    }
+    const inertiaComp = detail?.inertia_component || summary?.inertia_component;
+    if (inertiaComp) lines.push(`- **Inertia:** ${mdInlineText(inertiaComp)}`);
+    const userLabel = detail?.user_label || summary?.user_label;
+    if (userLabel) lines.push(`- **User:** ${mdInlineText(userLabel)}`);
+    if (state.meta?.app_env) {
+      lines.push(
+        `- **Environment:** ${mdInlineText(state.meta.app_env)} (Laravel ${mdInlineText(state.meta.laravel_version || "?")}, Lens ${mdInlineText(state.meta.lens_version || "?")})`,
+      );
+    }
+    if (route?.uri || route?.handler) {
+      lines.push(
+        `- **Route:** ${mdInlineCode(route.uri || "—")} -> ${mdInlineCode(route.handler || "—")}`,
+      );
+    }
+    if (Array.isArray(route?.middleware) && route.middleware.length) {
+      lines.push(`- **Middleware:** ${route.middleware.map(mdInlineText).join(", ")}`);
+    }
+    const redirectFrom =
+      requestData?.redirect_from_label ||
+      detail?.redirect_from_label ||
+      summary?.redirect_from_label;
+    const redirectTo = requestData?.redirect_to || detail?.redirect_to || summary?.redirect_to;
+    if (redirectFrom) lines.push(`- **Redirected From:** ${mdInlineText(redirectFrom)}`);
+    if (redirectTo) lines.push(`- **Redirected To:** ${mdInlineText(redirectTo)}`);
+
+    const excItems = Array.isArray(exceptions?.items) ? exceptions.items : [];
+    if (excItems.length) {
+      lines.push("", `## Exceptions (${excItems.length})`);
+      for (const ex of excItems) {
+        lines.push(
+          `- **[${ex.status ?? 500}] ${mdInlineCode(ex.error_type || "Error")}**: ${mdInlineText(ex.message || "")}`,
+        );
+        if (ex.location) lines.push(`  - Location: ${mdInlineCode(ex.location)}`);
+        if (Array.isArray(ex.chain) && ex.chain.length) {
+          lines.push(`  - Cause chain: ${ex.chain.map(mdInlineText).join(" -> ")}`);
+        }
+      }
+    }
+
+    const statements = Array.isArray(queries?.statements) ? queries.statements : [];
+    if (statements.length) {
+      const nPlusOne = findNPlusOne(statements);
+      const threshold = slowThresholdMs(queries);
+      const slowCount = statements.filter((q) => elapsed(q) >= threshold).length;
+      lines.push(
+        "",
+        `## SQL Queries (${queries?.count ?? statements.length} statements, ${formatMs(Number(queries?.total_ms) || 0)} total)`,
+      );
+      if (Number(queries?.duplicate_count) > 0) {
+        lines.push(`- **Exact Duplicates:** ${queries.duplicate_count}`);
+      }
+      if (slowCount > 0) {
+        lines.push(`- **Slow Queries (≥${threshold}ms):** ${slowCount}`);
+      }
+      if (nPlusOne.size) {
+        lines.push("- **N+1 Suspects:**");
+        for (const [sql, group] of nPlusOne) {
+          lines.push(
+            `  - ${group.count}× (${formatMs(group.ms)} total): ${mdInlineCode(truncateStr(sql, 200))}`,
+          );
+        }
+      }
+      const slowest = [...statements].sort((a, b) => elapsed(b) - elapsed(a)).slice(0, 5);
+      lines.push("- **Slowest Statements:**");
+      for (const q of slowest) {
+        const loc = q.location ? ` (${mdInlineText(q.location)})` : "";
+        lines.push(`  - ${formatMs(elapsed(q))}: ${mdInlineCode(truncateStr(q.sql, 200))}${loc}`);
+      }
+    }
+
+    if (cache && Number(cache.count) > 0) {
+      const rate =
+        typeof cache.hit_rate_pct === "number"
+          ? `${cache.hit_rate_pct.toFixed(1)}% hit rate, `
+          : "";
+      lines.push(
+        "",
+        `## Cache (${cache.count} ops, ${rate}${formatMs(Number(cache.total_ms) || 0)})`,
+      );
+      lines.push(
+        `- Hits: ${cache.hits || 0}, Misses: ${cache.misses || 0}, Writes: ${cache.writes || 0}, Forgets: ${cache.forgets || 0}, Flushes: ${cache.flushes || 0}`,
+      );
+    }
+
+    const httpCalls = Array.isArray(http?.requests) ? http.requests : [];
+    if (httpCalls.length) {
+      lines.push(
+        "",
+        `## Outbound HTTP (${httpCalls.length} calls, ${http.failed_count || 0} failed, ${formatMs(Number(http.total_ms) || 0)})`,
+      );
+      for (const call of httpCalls.slice(0, 10)) {
+        const statusStr = call.status != null ? String(call.status) : "ERR";
+        const errStr = call.error ? ` — ${mdInlineText(call.error)}` : "";
+        lines.push(
+          `- ${mdInlineCode(`${call.method || "GET"} ${call.url || ""}`)} [${statusStr}] (${formatMs(Number(call.duration_ms) || 0)})${errStr}`,
+        );
+      }
+    }
+
+    const msgItems = Array.isArray(messages)
+      ? messages
+      : Array.isArray(messages?.items)
+        ? messages.items
+        : [];
+    const importantMsgs = msgItems.filter((m) => m?.level === "error" || m?.level === "warn");
+    if (importantMsgs.length) {
+      lines.push("", `## Warnings & Errors (${importantMsgs.length})`);
+      for (const m of importantMsgs.slice(0, 15)) {
+        const loc = m.location ? ` (${mdInlineText(m.location)})` : "";
+        const target = m.target ? ` [${mdInlineText(m.target)}]` : "";
+        lines.push(
+          `- **${mdInlineText(String(m.level || "warn").toUpperCase())}**${target}: ${mdInlineText(m.message || "")}${loc}`,
+        );
+      }
+    }
+
+    return lines.join("\n");
+  }
+
+  function rerenderQueryRows() {
+    const list = el.panel.querySelector("#q-list");
+    const detail = selectedDetail();
+    const queries = detail?.collectors?.find((c) => c.id === "queries");
+    if (list && queries) {
+      list.innerHTML = renderQueryRows(queries.data, detail);
+    }
+  }
+
+  function updateRoutesListInPlace() {
+    if (!state.open || state.tab !== "route" || !state.showAllRoutes) return;
+    const detail = selectedDetail();
+    const route = detail?.collectors?.find((c) => c.id === "route");
+    const list = el.panel.querySelector("#routes-list");
+    const countEl = el.panel.querySelector("#routes-count");
+    if (list) {
+      list.innerHTML = renderAllRoutesRows(route?.data);
+    }
+    if (countEl) {
+      countEl.textContent = Array.isArray(state.allRoutes?.routes)
+        ? ` (${state.allRoutes.routes.length})`
+        : "";
+    }
+  }
+
+  async function loadAllRoutes() {
+    if (state.allRoutes?.loading) return;
+    state.allRoutes = { loading: true };
+    const seq = state.clearSeq;
+    updateRoutesListInPlace();
+    try {
+      const res = await origFetch(`${endpoint}/routes`, {
+        headers: { Accept: "application/json" },
+      });
+      if (seq !== state.clearSeq) return;
+      if (!res.ok) {
+        state.allRoutes = { error: `Failed to load routes (HTTP ${res.status}).` };
+      } else {
+        const body = await res.json();
+        if (seq !== state.clearSeq) return;
+        state.allRoutes = { routes: Array.isArray(body?.routes) ? body.routes : [] };
+      }
+    } catch {
+      if (seq === state.clearSeq) {
+        state.allRoutes = { error: "Network error while loading routes." };
+      }
+    } finally {
+      if (seq === state.clearSeq) {
+        updateRoutesListInPlace();
+      }
+    }
+  }
+
+  async function runExplain(requestId, queryIdx, restoreFocus = false) {
+    const key = `${requestId}:${queryIdx}`;
+    const focusExplainBtn = () => {
+      el.panel
+        .querySelector(`[data-action="explain-query"][data-q-idx="${queryIdx}"]`)
+        ?.focus({ preventScroll: true });
+    };
+    const existing = state.explains.get(key);
+    if (existing?.loading) return;
+    if (existing && !existing.error) {
+      existing.hidden = !existing.hidden;
+      rerenderQueryRows();
+      if (restoreFocus) focusExplainBtn();
+      return;
+    }
+
+    const seq = state.clearSeq;
+    const loadingEntry = { loading: true, hidden: false };
+    state.explains.set(key, loadingEntry);
+    const updateList = (shouldRestoreFocus) => {
+      if (selectedDetail()?.id !== requestId) return;
+      const activeEl = shadow.activeElement;
+      const hadFocusOnExplain = Boolean(
+        activeEl &&
+          ((activeEl.getAttribute?.("data-action") === "explain-query" &&
+            activeEl.getAttribute?.("data-q-idx") === String(queryIdx)) ||
+            (activeEl.getAttribute?.("data-action") === "close-explain" &&
+              activeEl.getAttribute?.("data-explain-key") === key)),
+      );
+      rerenderQueryRows();
+      if (shouldRestoreFocus || hadFocusOnExplain) {
+        focusExplainBtn();
+      }
+    };
+    updateList(restoreFocus);
+
+    const startedAt = Date.now();
+    let committed = false;
+    try {
+      const res = await origFetch(`${endpoint}/explain`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Lens": "1",
+        },
+        body: JSON.stringify({ request_id: requestId, query_index: queryIdx }),
+      });
+      if (seq !== state.clearSeq || state.explains.get(key) !== loadingEntry) return;
+      let body = null;
+      try {
+        body = await res.json();
+      } catch {}
+      if (seq !== state.clearSeq || state.explains.get(key) !== loadingEntry) return;
+      if (!res.ok) {
+        state.explains.set(key, {
+          error: body?.error || `EXPLAIN failed (HTTP ${res.status}).`,
+          hidden: false,
+        });
+      } else {
+        state.explains.set(key, {
+          data: body,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          hidden: false,
+        });
+      }
+      committed = true;
+    } catch {
+      if (seq === state.clearSeq && state.explains.get(key) === loadingEntry) {
+        state.explains.set(key, {
+          error: "Network error while running EXPLAIN.",
+          hidden: false,
+        });
+        committed = true;
+      }
+    } finally {
+      if (committed && seq === state.clearSeq) updateList(false);
+    }
+  }
 
   function syncTheme() {
     const dark = isDark();
@@ -1824,6 +4447,13 @@
     });
   }
 
+  function syncResizerAria() {
+    const { min, max } = heightBounds();
+    el.resizer.setAttribute("aria-valuemin", String(min));
+    el.resizer.setAttribute("aria-valuemax", String(max));
+    el.resizer.setAttribute("aria-valuenow", String(Math.round(state.height)));
+  }
+
   function render() {
     syncTheme();
     syncHostPosition();
@@ -1845,6 +4475,7 @@
 
     el.shell.classList.toggle("open", state.open);
     el.resizer.hidden = !state.open;
+    syncResizerAria();
     el.panel.hidden = !state.open;
     el.panel.style.height = `${state.height}px`;
     el.toggleBtn.textContent = state.open ? "▼" : "▲";
@@ -1852,6 +4483,7 @@
     el.toggleBtn.title = `${toggleLabel} (Alt+Shift+L)`;
     el.toggleBtn.setAttribute("aria-label", toggleLabel);
     el.toggleBtn.setAttribute("aria-expanded", String(state.open));
+    el.brandBtn?.setAttribute("aria-expanded", String(state.open));
 
     const tabsHtml = collectors
       .map((c) => {
@@ -1859,11 +4491,13 @@
         const isSelected = state.open && isCurrent;
         const badgeCount = typeof c.badge === "number" ? c.badge : c.badge?.count;
         const tone = typeof c.badge === "object" && c.badge ? badgeToneClass(c.badge.tone) : "";
+        const isEmptyOptional =
+          OPTIONAL_TABS.has(c.id) && !(typeof badgeCount === "number" && badgeCount > 0);
         const badge =
           typeof badgeCount === "number"
             ? `<span class="tab-count ${tone}">${esc(badgeCount)}</span>`
             : "";
-        return `<button type="button" id="tab-${esc(c.id)}" class="tab ${isSelected ? "active" : ""}" role="tab" aria-selected="${isSelected}" aria-controls="panel" tabindex="${isCurrent ? "0" : "-1"}" data-tab="${esc(c.id)}">${esc(c.label)}${badge}</button>`;
+        return `<button type="button" id="tab-${esc(c.id)}" class="tab ${isSelected ? "active" : ""}${isEmptyOptional ? " tab-empty" : ""}" role="tab" aria-selected="${isSelected}" aria-controls="panel" tabindex="${isCurrent ? "0" : "-1"}" data-tab="${esc(c.id)}">${esc(c.label)}${badge}</button>`;
       })
       .join("");
 
@@ -1886,17 +4520,61 @@
       ? `<span class="badge err">${esc(state.listError)}</span>`
       : '<span class="pill">Waiting for requests…</span>';
 
+    const envTooltip = summary && state.meta?.app_env ? buildMetaTooltip(state.meta) : "";
     if (summary) {
+      const envPill = state.meta?.app_env
+        ? `<span class="pill pill-env mono" data-env-pill>${esc(state.meta.app_env)}</span>`
+        : "";
+      const redirectInHistory = Boolean(
+        summary.redirect_from && state.summaries.some((r) => r.id === summary.redirect_from),
+      );
+      const redirectPill =
+        summary.redirect_from_label && summary.redirect_from
+          ? redirectInHistory
+            ? `<button type="button" class="pill pill-btn mono" data-action="select-request" data-id="${esc(summary.redirect_from)}" title="Redirected from ${esc(summary.redirect_from_label)} — click to inspect">↪ ${esc(truncateStr(summary.redirect_from_label, 32))}</button>`
+            : `<button type="button" class="pill pill-btn mono" disabled title="Redirect request is no longer in history">↪ ${esc(truncateStr(summary.redirect_from_label, 32))}</button>`
+          : "";
+      const userPill = summary.user_label
+        ? `<span class="pill pill-user" title="Authenticated user"><strong>${esc(truncateStr(summary.user_label, 28))}</strong></span>`
+        : "";
+      const sizePill =
+        Number(summary.response_bytes) > 0
+          ? `<span class="pill pill-size mono" title="Response size">${esc(formatBytes(summary.response_bytes))}</span>`
+          : "";
       pillsHtml = `
+        ${redirectPill}
+        ${userPill}
         ${summary.inertia_component ? `<span class="pill">Inertia <strong>${esc(summary.inertia_component)}</strong></span>` : ""}
         <span class="pill mono"><strong>${esc(summary.query_count)}</strong> SQL · ${formatMs(summary.total_query_ms)}</span>
+        ${sizePill}
         <span class="pill mono"><strong>${formatMs(summary.duration_ms)}</strong></span>
+        ${envPill}
       `;
     }
 
     if (pillsHtml !== state.lastPillsHtml) {
       el.pills.innerHTML = pillsHtml;
       state.lastPillsHtml = pillsHtml;
+      state.lastEnvTooltip = "";
+    }
+    if (summary && state.meta?.app_env) {
+      const nextTooltip = envTooltip || state.meta.app_env;
+      if (nextTooltip !== state.lastEnvTooltip) {
+        const envEl = el.pills.querySelector("[data-env-pill]");
+        if (envEl) envEl.setAttribute("title", nextTooltip);
+        state.lastEnvTooltip = nextTooltip;
+      }
+    }
+
+    el.historyFilterBtn.hidden = !summary;
+    el.historyFilterBtn.classList.toggle(
+      "active",
+      state.historyFilterOpen || Boolean(state.historyFilter.trim()),
+    );
+    el.historyFilterBtn.setAttribute("aria-expanded", String(state.historyFilterOpen));
+    el.historyFilterInput.hidden = !summary || !state.historyFilterOpen;
+    if (el.historyFilterInput.value !== state.historyFilter) {
+      el.historyFilterInput.value = state.historyFilter;
     }
 
     el.select.hidden = !summary;
@@ -1904,21 +4582,39 @@
     el.pinBtn.classList.toggle("active", state.pinned);
     el.pinBtn.setAttribute("aria-pressed", String(state.pinned));
     el.pinBtn.textContent = state.pinned ? "Pinned" : "Pin";
+    el.copyAiBtn.hidden = !summary;
+    el.exportJsonBtn.hidden = !summary;
 
     if (summary) {
-      const selectHtml = state.summaries
-        .map((r) => {
-          const ts = formatTime(r.timestamp_ms);
-          const label = `${ts ? `[${ts}] ` : ""}${r.method} ${r.path}${r.query_string ? `?${r.query_string}` : ""} · ${r.status} · ${formatMs(r.duration_ms)} · ${r.query_count}q`;
-          return `<option value="${esc(r.id)}" ${r.id === summary.id ? "selected" : ""}>${esc(label)}</option>`;
-        })
-        .join("");
-      if (selectHtml !== state.lastSelectHtml && shadow.activeElement !== el.select) {
-        el.select.innerHTML = selectHtml;
-        state.lastSelectHtml = selectHtml;
-      }
-      if (el.select.value !== summary.id) {
-        el.select.value = summary.id;
+      const hasFilter = Boolean(state.historyFilter.trim());
+      const filteredSummaries = hasFilter
+        ? state.summaries.filter((r) => matchesHistoryFilter(r, state.historyFilter))
+        : state.summaries;
+      const summaryIncluded = filteredSummaries.some((r) => r.id === summary.id);
+      const placeholderOption =
+        hasFilter && !summaryIncluded && filteredSummaries.length > 0
+          ? `<option value="" disabled selected>${esc(filteredSummaries.length)} matching…</option>`
+          : "";
+      const selectHtml = filteredSummaries.length
+        ? placeholderOption +
+          filteredSummaries
+            .map((r) => {
+              const ts = formatTime(r.timestamp_ms);
+              const label = `${ts ? `[${ts}] ` : ""}${r.method} ${r.path}${r.query_string ? `?${r.query_string}` : ""} · ${r.status} · ${formatMs(r.duration_ms)} · ${r.query_count}q`;
+              return `<option value="${esc(r.id)}" ${r.id === summary.id ? "selected" : ""}>${esc(label)}</option>`;
+            })
+            .join("")
+        : '<option value="" disabled selected>No matching requests</option>';
+      if (shadow.activeElement !== el.select) {
+        if (selectHtml !== state.lastSelectHtml) {
+          el.select.innerHTML = selectHtml;
+          state.lastSelectHtml = selectHtml;
+        }
+        if (summaryIncluded && el.select.value !== summary.id) {
+          el.select.value = summary.id;
+        } else if (!summaryIncluded && el.select.value !== "") {
+          el.select.value = "";
+        }
       }
     }
 
@@ -1973,6 +4669,8 @@
         }
         if (active.id === "timeline") {
           applyTimelineWidths();
+        } else if (active.id === "route" && state.showAllRoutes && !state.allRoutes) {
+          loadAllRoutes();
         }
       } catch (err) {
         console.error(`[laravel-rust-lens] Renderer "${active.id}" failed:`, err);
@@ -1991,10 +4689,14 @@
     render();
   }
 
-  function toggleMinimized(force) {
+  function toggleMinimized(force, manageFocus = false) {
     state.minimized = typeof force === "boolean" ? force : !state.minimized;
     storage.set(STORAGE.minimized, String(state.minimized));
     render();
+    if (manageFocus) {
+      if (state.minimized) el.restore.focus?.();
+      else el.toggleBtn.focus?.();
+    }
   }
 
   async function copyText(text) {
@@ -2016,36 +4718,42 @@
   let queuedId;
   let hasQueued = false;
 
-  async function loadDetail(id) {
-    if (state.inFlightDetails.has(id)) return;
-    state.inFlightDetails.add(id);
+  function loadDetail(id) {
+    const existing = state.inFlightDetails.get(id);
+    if (existing) return existing;
     const seq = state.clearSeq;
-    try {
-      const res = await origFetch(`${endpoint}/requests/${encodeURIComponent(id)}`, {
-        headers: { Accept: "application/json" },
-      });
-      if (seq !== state.clearSeq) return;
-      if (!res.ok) {
-        state.details.set(id, {
-          __error: `Failed to load request details (HTTP ${res.status}).`,
+    const promise = (async () => {
+      try {
+        const res = await origFetch(`${endpoint}/requests/${encodeURIComponent(id)}`, {
+          headers: { Accept: "application/json" },
         });
-      } else {
-        const profile = await res.json();
         if (seq !== state.clearSeq) return;
-        state.details.set(profile.id, profile);
+        if (!res.ok) {
+          state.details.set(id, {
+            __error: `Failed to load request details (HTTP ${res.status}).`,
+          });
+        } else {
+          const profile = await res.json();
+          if (seq !== state.clearSeq) return;
+          state.details.set(profile?.id || id, profile);
+        }
+      } catch {
+        if (seq === state.clearSeq) {
+          state.details.set(id, { __error: "Network error while loading request details." });
+        }
+      } finally {
+        if (state.inFlightDetails.get(id) === promise) {
+          state.inFlightDetails.delete(id);
+        }
+        if (seq === state.clearSeq && state.open && selectedSummary()?.id === id) {
+          const summary = selectedSummary();
+          const activeMeta = resolveTab(summary?.collectors || []);
+          renderPanel(summary, activeMeta, true);
+        }
       }
-    } catch {
-      if (seq === state.clearSeq) {
-        state.details.set(id, { __error: "Network error while loading request details." });
-      }
-    } finally {
-      state.inFlightDetails.delete(id);
-      if (seq === state.clearSeq && state.open && selectedSummary()?.id === id) {
-        const summary = selectedSummary();
-        const activeMeta = resolveTab(summary?.collectors || []);
-        renderPanel(summary, activeMeta, true);
-      }
-    }
+    })();
+    state.inFlightDetails.set(id, promise);
+    return promise;
   }
 
   async function refresh(selectId) {
@@ -2075,6 +4783,9 @@
       state.listError = null;
       const data = await res.json();
       if (seq !== state.clearSeq) return;
+      if (data.meta && typeof data.meta === "object") {
+        state.meta = data.meta;
+      }
       const incoming = Array.isArray(data.requests) ? data.requests : [];
       if (latestId && incoming.length) {
         const seen = new Set(incoming.map((r) => r.id));
@@ -2083,12 +4794,22 @@
           MAX_CLIENT_SUMMARIES,
         );
       } else if (!latestId) {
-        state.summaries = incoming;
+        state.summaries = incoming.slice(0, MAX_CLIENT_SUMMARIES);
       }
 
       const validIds = new Set(state.summaries.map((r) => r.id));
       for (const cachedId of state.details.keys()) {
         if (!validIds.has(cachedId)) state.details.delete(cachedId);
+      }
+      for (const explainKey of state.explains.keys()) {
+        const sep = explainKey.lastIndexOf(":");
+        const reqId = sep === -1 ? explainKey : explainKey.slice(0, sep);
+        if (!validIds.has(reqId)) state.explains.delete(explainKey);
+      }
+      for (const groupKey of state.expandedGroups) {
+        const sep = groupKey.lastIndexOf(":");
+        const reqId = sep === -1 ? groupKey : groupKey.slice(0, sep);
+        if (!validIds.has(reqId)) state.expandedGroups.delete(groupKey);
       }
 
       if (selectId && !state.pinned && validIds.has(selectId)) {
@@ -2113,11 +4834,13 @@
 
   function handleShortcut(e) {
     if (e.repeat || !e.altKey || !e.shiftKey || e.code !== "KeyL") return;
-    const active = document.activeElement;
+    const active = e.composedPath?.()[0] || document.activeElement;
     const tag = active?.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || active?.isContentEditable) return;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || active?.isContentEditable) {
+      return;
+    }
     e.preventDefault();
-    if (state.minimized) toggleMinimized(false);
+    if (state.minimized) toggleMinimized(false, true);
     else toggleOpen();
   }
 
@@ -2140,18 +4863,104 @@
     });
   }
 
-  el.restore.addEventListener("click", () => toggleMinimized(false));
+  el.restore.addEventListener("click", () => toggleMinimized(false, true));
 
   shadow.addEventListener("click", async (e) => {
-    const target = e.target.closest("[data-action], [data-tab], [data-copy-idx]");
+    const target = e.target.closest(
+      "[data-action], [data-tab], [data-copy-idx], [data-copy-runnable-idx]",
+    );
     if (!target) return;
 
     const action = target.getAttribute("data-action");
     if (action === "toggle-open") return toggleOpen();
-    if (action === "minimize") return toggleMinimized(true);
+    if (action === "minimize") return toggleMinimized(true, true);
     if (action === "toggle-pin") {
       state.pinned = !state.pinned;
       render();
+      return;
+    }
+    if (action === "toggle-history-filter") {
+      state.historyFilterOpen = !state.historyFilterOpen;
+      if (!state.historyFilterOpen && state.historyFilter) {
+        state.historyFilter = "";
+      }
+      state.lastSelectHtml = "";
+      render();
+      if (state.historyFilterOpen) {
+        el.historyFilterInput.focus?.();
+      }
+      return;
+    }
+    if (action === "select-request") {
+      const id = target.getAttribute("data-id");
+      if (id && state.summaries.some((r) => r.id === id)) {
+        state.selectedId = id;
+        state.pinned = id !== state.summaries[0]?.id;
+        state.lastPanelKey = "";
+        if (!state.details.has(id) && !state.inFlightDetails.has(id)) {
+          loadDetail(id);
+        }
+        render();
+      }
+      return;
+    }
+    if (action === "copy-ai") {
+      const summary = selectedSummary();
+      if (!summary) return;
+      const seq = state.clearSeq;
+      let detail = state.details.get(summary.id);
+      if (!detail) {
+        await loadDetail(summary.id);
+        if (seq !== state.clearSeq) return;
+        detail = state.details.get(summary.id);
+      }
+      if (!detail || detail.__error) {
+        flashButtonLabel(target, "Failed", "Copy AI");
+        return;
+      }
+      try {
+        await copyText(buildAiReport(summary, detail));
+        flashButtonLabel(target, "Copied", "Copy AI");
+      } catch {
+        flashButtonLabel(target, "Failed", "Copy AI");
+      }
+      return;
+    }
+    if (action === "export-json") {
+      const summary = selectedSummary();
+      if (!summary) return;
+      const seq = state.clearSeq;
+      let detail = state.details.get(summary.id);
+      if (!detail) {
+        await loadDetail(summary.id);
+        if (seq !== state.clearSeq) return;
+        detail = state.details.get(summary.id);
+      }
+      if (!detail || detail.__error) {
+        flashButtonLabel(target, "Failed", "JSON");
+        return;
+      }
+      try {
+        const json = JSON.stringify(detail, null, 2);
+        if (typeof Blob !== "undefined" && typeof URL !== "undefined" && URL.createObjectURL) {
+          const blob = new Blob([json], { type: "application/json" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `lens-${String(detail.id || "request").replace(/[^a-zA-Z0-9._-]/g, "_")}.json`;
+          document.body.appendChild(a);
+          a.addEventListener("click", (ev) => ev.stopPropagation(), { once: true });
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          flashButtonLabel(target, "Saved", "JSON");
+        } else {
+          await copyText(json);
+          flashButtonLabel(target, "Copied", "JSON");
+        }
+      } catch {
+        flashButtonLabel(target, "Failed", "JSON");
+      }
       return;
     }
     if (action === "retry-detail") {
@@ -2183,17 +4992,63 @@
       if (pinned) target.scrollIntoView?.({ block: "start" });
       return;
     }
-    if (action === "toggle-dups" || action === "toggle-n1") {
-      const key = action === "toggle-dups" ? "duplicatesOnly" : "nPlusOneOnly";
+    if (action === "toggle-dups" || action === "toggle-n1" || action === "toggle-slow") {
+      const key =
+        action === "toggle-dups"
+          ? "duplicatesOnly"
+          : action === "toggle-n1"
+            ? "nPlusOneOnly"
+            : "slowOnly";
       state[key] = !state[key];
       target.classList.toggle("active", state[key]);
       target.setAttribute("aria-pressed", String(state[key]));
-      const list = el.panel.querySelector("#q-list");
+      rerenderQueryRows();
+      return;
+    }
+    if (action === "toggle-sql-pretty") {
+      state.sqlPretty = !state.sqlPretty;
+      storage.set(STORAGE.sqlPretty, String(state.sqlPretty));
+      target.classList.toggle("active", state.sqlPretty);
+      target.setAttribute("aria-pressed", String(state.sqlPretty));
+      rerenderQueryRows();
+      return;
+    }
+    if (action === "explain-query") {
+      const qIdx = Number(target.getAttribute("data-q-idx"));
       const detail = selectedDetail();
-      const queries = detail?.collectors?.find((c) => c.id === "queries");
-      if (list && queries) {
-        list.innerHTML = renderQueryRows(queries.data);
+      if (detail?.id && Number.isInteger(qIdx) && qIdx >= 0) {
+        runExplain(detail.id, qIdx, true);
       }
+      return;
+    }
+    if (action === "close-explain") {
+      const key = target.getAttribute("data-explain-key");
+      if (key) {
+        state.explains.delete(key);
+        rerenderQueryRows();
+        const sep = key.lastIndexOf(":");
+        const qIdx = sep === -1 ? "" : key.slice(sep + 1);
+        if (qIdx !== "") {
+          el.panel
+            .querySelector(`[data-action="explain-query"][data-q-idx="${CSS.escape(qIdx)}"]`)
+            ?.focus({ preventScroll: true });
+        }
+      }
+      return;
+    }
+    if (action === "toggle-all-routes") {
+      state.showAllRoutes = !state.showAllRoutes;
+      const summary = selectedSummary();
+      const activeMeta = resolveTab(summary?.collectors || []);
+      renderPanel(summary, activeMeta, true);
+      if (state.showAllRoutes && (!state.allRoutes || state.allRoutes.error)) {
+        loadAllRoutes();
+      }
+      el.panel.querySelector('[data-action="toggle-all-routes"]')?.focus({ preventScroll: true });
+      return;
+    }
+    if (action === "retry-routes") {
+      loadAllRoutes();
       return;
     }
     if (action === "tl-filter") {
@@ -2286,18 +5141,10 @@
       if (resolvedSql) {
         try {
           await copyText(String(resolvedSql));
-          target.textContent = "Copied";
+          flashButtonLabel(target, "Copied", "Copy SQL");
         } catch {
-          target.textContent = "Failed";
+          flashButtonLabel(target, "Failed", "Copy SQL");
         }
-        const prevTimer = copyTimers.get(target);
-        if (prevTimer) clearTimeout(prevTimer);
-        copyTimers.set(
-          target,
-          setTimeout(() => {
-            target.textContent = "Copy SQL";
-          }, 1200),
-        );
       }
       return;
     }
@@ -2307,6 +5154,7 @@
       state.queryFilter = "";
       state.duplicatesOnly = false;
       state.nPlusOneOnly = false;
+      state.slowOnly = false;
       state.ensureQueryIdx = Number.isInteger(parsedIdx) && parsedIdx >= 0 ? parsedIdx : null;
       state.tab = "queries";
       storage.set(STORAGE.tab, state.tab);
@@ -2327,34 +5175,49 @@
       return;
     }
     if (action === "clear") {
-      state.clearSeq += 1;
       try {
         const res = await origFetch(`${endpoint}/requests`, {
           method: "DELETE",
           headers: { "X-Lens": "1" },
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          flashButtonLabel(target, "Failed", "Clear");
+          return;
+        }
+        state.clearSeq += 1;
         state.summaries = [];
         state.details.clear();
         state.inFlightDetails.clear();
+        state.explains.clear();
+        state.allRoutes = null;
+        state.showAllRoutes = false;
+        state.expandedGroups.clear();
         state.selectedId = null;
         state.pinned = false;
         state.listError = null;
         state.queryFilter = "";
         state.messageFilter = "";
+        state.cacheFilter = "";
+        state.routesFilter = "";
+        state.historyFilter = "";
+        state.historyFilterOpen = false;
         state.duplicatesOnly = false;
+        state.nPlusOneOnly = false;
+        state.slowOnly = false;
         state.ensureQueryIdx = null;
         state.timelineFilter = "all";
         state.timelineSort = "order";
         state.timelineExpandedKey = null;
         state.lastTabsHtml = "";
         state.lastPillsHtml = "";
+        state.lastEnvTooltip = "";
         state.lastSelectHtml = "";
         state.lastPanelKey = "";
         state.lastPanelDetailId = null;
         render();
       } catch (err) {
         console.error("[laravel-rust-lens] Failed to clear requests:", err);
+        flashButtonLabel(target, "Failed", "Clear");
       }
       return;
     }
@@ -2371,6 +5234,22 @@
       return;
     }
 
+    const copyRunnableIdx = target.getAttribute("data-copy-runnable-idx");
+    if (copyRunnableIdx !== null) {
+      const detail = selectedDetail();
+      const queries = detail?.collectors?.find((c) => c.id === "queries");
+      const stmt = queries?.data?.statements?.[Number(copyRunnableIdx)];
+      if (stmt) {
+        try {
+          await copyText(interpolateSql(stmt.sql ?? "", stmt.bindings, stmt.driver));
+          flashButtonLabel(target, "Copied", "Copy SQL+");
+        } catch {
+          flashButtonLabel(target, "Failed", "Copy SQL+");
+        }
+      }
+      return;
+    }
+
     const copyIdx = target.getAttribute("data-copy-idx");
     if (copyIdx !== null) {
       const detail = selectedDetail();
@@ -2379,24 +5258,21 @@
       if (stmt) {
         try {
           await copyText(String(stmt.sql ?? ""));
-          target.textContent = "Copied";
+          flashButtonLabel(target, "Copied", "Copy");
         } catch {
-          target.textContent = "Failed";
+          flashButtonLabel(target, "Failed", "Copy");
         }
-        const prevTimer = copyTimers.get(target);
-        if (prevTimer) clearTimeout(prevTimer);
-        copyTimers.set(
-          target,
-          setTimeout(() => {
-            target.textContent = "Copy";
-          }, 1200),
-        );
       }
     }
   });
 
+  el.select.addEventListener("blur", () => {
+    render();
+  });
+
   shadow.addEventListener("change", (e) => {
     if (e.target.id === "req-select") {
+      if (!e.target.value) return;
       state.selectedId = e.target.value;
       state.pinned = state.selectedId !== state.summaries[0]?.id;
       state.lastPanelKey = "";
@@ -2408,12 +5284,7 @@
     const action = e.target.getAttribute("data-action");
     if (action === "filter-queries") {
       state.queryFilter = e.target.value;
-      const list = el.panel.querySelector("#q-list");
-      const detail = selectedDetail();
-      const queries = detail?.collectors?.find((c) => c.id === "queries");
-      if (list && queries) {
-        list.innerHTML = renderQueryRows(queries.data);
-      }
+      rerenderQueryRows();
     } else if (action === "filter-messages") {
       state.messageFilter = e.target.value;
       const list = el.panel.querySelector("#msg-list");
@@ -2422,21 +5293,48 @@
       if (list && messages) {
         list.innerHTML = renderMessageRows(messages.data);
       }
+    } else if (action === "filter-cache") {
+      state.cacheFilter = e.target.value;
+      const list = el.panel.querySelector("#cache-list");
+      const detail = selectedDetail();
+      const cache = detail?.collectors?.find((c) => c.id === "cache");
+      if (list && cache) {
+        list.innerHTML = renderCacheRows(cache.data);
+      }
+    } else if (action === "filter-routes") {
+      state.routesFilter = e.target.value;
+      const container = el.panel.querySelector("#routes-list");
+      const detail = selectedDetail();
+      const route = detail?.collectors?.find((c) => c.id === "route");
+      if (container) {
+        container.innerHTML = renderAllRoutesRows(route?.data);
+      }
+    } else if (action === "filter-history") {
+      state.historyFilter = e.target.value;
+      state.lastSelectHtml = "";
+      render();
     }
   });
 
   el.tabs.addEventListener("keydown", (e) => {
-    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
     const tabs = Array.from(el.tabs.querySelectorAll('[role="tab"]'));
     const idx = tabs.indexOf(shadow.activeElement);
     if (idx === -1 || !tabs.length) return;
     e.preventDefault();
-    const next = tabs[(idx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+    let nextIdx = idx;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabs.length - 1;
+    const next = tabs[nextIdx];
     next.focus();
+    if (state.open && (tabs.length <= 1 || nextIdx === idx)) return;
     next.click();
   });
 
   el.resizer.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     el.resizer.setPointerCapture(e.pointerId);
     const startY = e.clientY;
@@ -2444,6 +5342,7 @@
     const onMove = (ev) => {
       state.height = clampHeight(startH + (startY - ev.clientY));
       el.panel.style.height = `${state.height}px`;
+      syncResizerAria();
     };
     const onUp = () => {
       storage.set(STORAGE.height, String(Math.round(state.height)));
@@ -2461,6 +5360,7 @@
     e.preventDefault();
     state.height = clampHeight(state.height + (e.key === "ArrowUp" ? 24 : -24));
     el.panel.style.height = `${state.height}px`;
+    syncResizerAria();
     storage.set(STORAGE.height, String(Math.round(state.height)));
   });
 
@@ -2468,11 +5368,20 @@
   window.addEventListener("resize", () => {
     state.height = clampHeight(state.height);
     if (state.open) el.panel.style.height = `${state.height}px`;
+    syncResizerAria();
   });
 
   window.fetch = async (...args) => {
     const response = await origFetch(...args);
-    const reqUrl = typeof args[0] === "string" ? args[0] : args[0]?.url || "";
+    const first = args[0];
+    const reqUrl =
+      typeof first === "string"
+        ? first
+        : typeof URL !== "undefined" && first instanceof URL
+          ? first.href
+          : typeof first?.url === "string"
+            ? first.url
+            : "";
     if (isSameOriginUrl(reqUrl)) {
       const id = response.headers.get("x-lens-id");
       if (id) refresh(id);

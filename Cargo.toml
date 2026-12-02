@@ -24,7 +24,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []
-database = ["laravel-rust/database"]
+database = ["laravel-rust/database", "tokio/time"]
 database-sqlite = ["database", "laravel-rust/database-sqlite"]
 database-postgres = ["database", "laravel-rust/database-postgres"]
 database-mysql = ["database", "laravel-rust/database-mysql"]

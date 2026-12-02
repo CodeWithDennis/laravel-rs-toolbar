@@ -48,7 +48,9 @@ jobs:
           cargo test --features database-sqlite
 
       - name: Docs
-        run: cargo doc --no-deps --features database-sqlite
+        run: |
+          cargo doc --no-deps
+          cargo doc --no-deps --features database-sqlite
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -59,7 +61,7 @@ jobs:
       - name: JS Syntax & Biome
         run: |
           node --check resources/assets/lens.js
-          npx --yes @biomejs/biome@2.6.9 check resources/assets/lens.js tests/*.mjs
+          npx --yes @biomejs/biome@2.6.9 check resources/assets/lens.js tests
 
       - name: JS Tests
         run: node --test tests/*.test.mjs

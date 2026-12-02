@@ -1,7 +1,9 @@
-use std::collections::BTreeMap;
-use std::fmt::Write;
-use std::sync::Arc;
-use std::time::Instant;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::io;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -9,9 +11,20 @@ use laravel::axum::body::Body;
 use laravel::axum::http::response::Parts;
 use laravel::http::header::HeaderName;
 use laravel::http::{HeaderMap, HeaderValue, Method, Middleware, Next, Request, Response, header};
+use laravel::session::Session;
+use serde_json::{Map, Value, json};
 
 use crate::collector::RequestSnapshot;
-use crate::store::{LensStore, RequestSummary, cap_string, run_in_scope};
+use crate::config::strip_port;
+use crate::redact::{
+    REDACTED, extract_redacted_context, is_sensitive_key, mask_session_id,
+    parse_and_redact_query_params, redact_json_map, redact_json_value, redact_query_string,
+    redact_url, sanitize_headers, scrub_secret_text,
+};
+use crate::store::{
+    LensStore, MAX_STRING_BYTES, RedirectInfo, RequestSummary, TRUNCATED_SUFFIX, active_scope,
+    cap_string, request_authority, run_in_scope,
+};
 
 const CORE_SCRIPT_PATH: &str = "/vendor/lens/lens.js";
 const SCRIPT_MARKER: &str = "data-laravel-rust-lens";
@@ -23,6 +36,7 @@ const CONTENT_MD5_HEADER: HeaderName = HeaderName::from_static("content-md5");
 struct RouteMeta {
     uri: Option<String>,
     handler: Option<String>,
+    domain: Option<String>,
     params: Vec<(String, String)>,
 }
 
@@ -47,6 +61,71 @@ impl InjectionPolicy {
             max_inspect_bytes,
         }
     }
+}
+
+struct RequestCapture {
+    method: String,
+    path: String,
+    request_host: Option<String>,
+    query_string: String,
+    query_params: Vec<(String, String)>,
+    is_inertia: bool,
+    request_headers: BTreeMap<String, Vec<String>>,
+    route_meta: RouteMeta,
+    route_middleware: Vec<String>,
+    redirect_from: Option<String>,
+    redirect_from_label: Option<String>,
+}
+
+struct InstrumentedResponse {
+    response: Response,
+    response_headers: BTreeMap<String, Vec<String>>,
+    status: u16,
+    inertia_component: Option<String>,
+    inertia_page: Option<Value>,
+    response_bytes: usize,
+    response_content_type: Option<String>,
+    response_preview: Option<String>,
+}
+
+impl InstrumentedResponse {
+    const fn uninspected(
+        response: Response,
+        response_headers: BTreeMap<String, Vec<String>>,
+        status: u16,
+        response_bytes: usize,
+        response_content_type: Option<String>,
+    ) -> Self {
+        Self {
+            response,
+            response_headers,
+            status,
+            inertia_component: None,
+            inertia_page: None,
+            response_bytes,
+            response_content_type,
+            response_preview: None,
+        }
+    }
+}
+
+struct ResponseCapture {
+    response: Response,
+    response_headers: BTreeMap<String, Vec<String>>,
+    status: u16,
+    duration: Duration,
+    inertia_component: Option<String>,
+    inertia_page: Option<Value>,
+    response_bytes: usize,
+    response_content_type: Option<String>,
+    response_preview: Option<String>,
+    redirect_to: Option<String>,
+    request_input: Option<Value>,
+    context_values: BTreeMap<String, String>,
+    session_id: Option<String>,
+    session_data: Option<BTreeMap<String, Value>>,
+    auth_user: Option<Value>,
+    user_label: Option<String>,
 }
 
 #[derive(Clone)]
@@ -80,7 +159,11 @@ impl LensMiddleware {
 }
 
 impl Middleware for LensMiddleware {
-    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+    async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+        if active_scope(Some(self.store.nonce())).is_some() {
+            return Ok(next.run(request).await);
+        }
+
         let path = request.path().to_owned();
         if should_skip(&path, &self.route_prefix, &self.skip_paths) {
             return Ok(next.run(request).await);
@@ -91,77 +174,329 @@ impl Middleware for LensMiddleware {
             self.store.is_authorized(&request),
             self.max_inspect_bytes,
         );
-        let method = request.method().as_str().to_owned();
-        let query_string = redact_query_string(request.uri().query().unwrap_or_default());
-        let is_inertia = request.header("x-inertia").is_some();
-        let request_headers = sanitize_headers(request.headers(), &self.redacted_headers);
-        let route_meta = extract_route(&request);
+        let req_capture = capture_request(&request, &path, &self.store, &self.redacted_headers);
+        let captured_input = attach_input_observer(&mut request, &req_capture.query_params);
 
         let started = Instant::now();
         let (id, guard) = self.store.start_request(started);
         let scope = guard.scope();
 
-        let (final_response, response_headers, status, duration, inertia_component) =
-            run_in_scope(scope.clone(), async {
-                self.store.run_on_request(&request, &scope);
+        let capture = run_in_scope(scope.clone(), async {
+            self.store.run_on_request(&request, &scope);
 
-                let response = next.run(request).await;
-                let duration = started.elapsed();
+            let response = next.run(request).await;
+            let duration = started.elapsed();
 
-                let (instrumented, status, inertia_component) = instrument_response(
-                    response,
-                    &id,
-                    &policy,
-                    &self.route_prefix,
-                    &self.extra_scripts,
-                )
-                .await;
-
-                let (parts, body) = instrumented.into_http().into_parts();
-                self.store.run_on_response(&parts, &scope).await;
-                let response_headers = sanitize_headers(&parts.headers, &self.redacted_headers);
-                (
-                    rebuild_response(parts, body),
-                    response_headers,
-                    status,
-                    duration,
-                    inertia_component,
-                )
-            })
+            let instrumented = instrument_response(
+                response,
+                &id,
+                &policy,
+                &self.route_prefix,
+                &self.extra_scripts,
+                &self.redacted_headers,
+            )
             .await;
 
-        let data = guard.finish();
+            let (parts, body) = instrumented.response.into_http().into_parts();
+            self.store.run_on_response(&parts, &scope).await;
 
-        let snapshot = RequestSnapshot {
-            summary: RequestSummary {
-                method,
-                path,
-                query_string,
-                status,
+            let redirect_to = capture_redirect(
+                &self.store,
+                &id,
+                &req_capture,
+                instrumented.status,
+                &parts.headers,
+            );
+            let request_input = captured_input
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .map(|(map, _)| redact_json_value(Value::Object(map)));
+            let context_values = extract_context_strings();
+            let session_state = extract_session_state(&parts);
+
+            ResponseCapture {
+                response: rebuild_response(parts, body),
+                response_headers: instrumented.response_headers,
+                status: instrumented.status,
                 duration,
-                is_inertia,
-                inertia_component,
-            },
-            route_uri: route_meta.uri,
-            route_handler: route_meta.handler,
-            route_params: route_meta.params,
-            request_headers,
-            response_headers,
-            queries: data.queries,
-            messages: data.messages,
-            spans: data.spans,
-            truncated_queries: data.truncated_queries,
-            truncated_messages: data.truncated_messages,
-            truncated_spans: data.truncated_spans,
-            truncated_entries: data.truncated_entries,
-            raw_entries: data.raw_entries,
-            typed_entries: data.typed_entries,
-        };
+                inertia_component: instrumented.inertia_component,
+                inertia_page: instrumented.inertia_page,
+                response_bytes: instrumented.response_bytes,
+                response_content_type: instrumented.response_content_type,
+                response_preview: instrumented.response_preview,
+                redirect_to,
+                request_input,
+                context_values,
+                session_id: session_state.session_id,
+                session_data: session_state.session_data,
+                auth_user: session_state.auth_user,
+                user_label: session_state.user_label,
+            }
+        })
+        .await;
 
+        let data = guard.finish();
+        let (response, snapshot) = build_snapshot(req_capture, capture, data);
         self.store.finalize(id, snapshot);
 
-        Ok(final_response)
+        Ok(response)
     }
+}
+
+fn capture_request(
+    request: &Request,
+    raw_path: &str,
+    store: &LensStore,
+    redacted_headers: &[String],
+) -> RequestCapture {
+    let method = request.method().as_str().to_owned();
+    let request_host = request_authority(request)
+        .and_then(strip_port)
+        .filter(|h| !h.is_empty())
+        .map(ToOwned::to_owned);
+    let raw_query = request.uri().query().unwrap_or_default();
+    let query_string = cap_string(redact_query_string(raw_query));
+    let query_params = parse_and_redact_query_params(raw_query);
+    let is_inertia = request.header("x-inertia").is_some();
+    let request_headers = sanitize_headers(request.headers(), redacted_headers);
+    let route_meta = extract_route(request);
+    if let (Some(uri), Some(handler)) = (route_meta.uri.as_deref(), route_meta.handler.as_deref()) {
+        store.record_observed_route(&method, uri, route_meta.domain.as_deref(), handler);
+    }
+    let route_middleware = lookup_route_middleware(store, &method, &route_meta);
+
+    // Match redirects against the raw request path before redacting sensitive route segments.
+    let (redirect_from, redirect_from_label) = store
+        .take_redirect_source(&method, raw_path)
+        .map_or((None, None), |(from_id, from_label)| {
+            (Some(from_id), Some(from_label))
+        });
+
+    let path = cap_string(redact_path_for_route(raw_path, route_meta.uri.as_deref()));
+
+    RequestCapture {
+        method,
+        path,
+        request_host,
+        query_string,
+        query_params,
+        is_inertia,
+        request_headers,
+        route_meta,
+        route_middleware,
+        redirect_from,
+        redirect_from_label,
+    }
+}
+
+fn build_snapshot(
+    req: RequestCapture,
+    res: ResponseCapture,
+    data: crate::store::RequestData,
+) -> (Response, RequestSnapshot) {
+    let mut snapshot = RequestSnapshot {
+        summary: RequestSummary {
+            method: req.method,
+            path: req.path,
+            query_string: req.query_string,
+            status: res.status,
+            duration: res.duration,
+            is_inertia: req.is_inertia,
+            inertia_component: res.inertia_component,
+            response_bytes: res.response_bytes,
+            redirect_from: req.redirect_from,
+            redirect_from_label: req.redirect_from_label,
+            redirect_to: res.redirect_to,
+            user_label: res.user_label,
+        },
+        route_uri: req.route_meta.uri,
+        route_handler: req.route_meta.handler,
+        route_domain: req.route_meta.domain,
+        route_params: req.route_meta.params,
+        route_middleware: req.route_middleware,
+        query_params: req.query_params,
+        request_headers: req.request_headers,
+        response_headers: res.response_headers,
+        request_input: res.request_input,
+        response_content_type: res.response_content_type,
+        response_preview: res.response_preview,
+        inertia_page: res.inertia_page,
+        session_id: res.session_id,
+        session_data: res.session_data,
+        auth_user: res.auth_user,
+        context_values: res.context_values,
+        ..RequestSnapshot::default()
+    };
+    snapshot.apply_data(data);
+    (res.response, snapshot)
+}
+
+type CapturedInputSlot = Arc<Mutex<Option<(Map<String, Value>, bool)>>>;
+
+fn attach_input_observer(
+    request: &mut Request,
+    query_params: &[(String, String)],
+) -> CapturedInputSlot {
+    let captured: CapturedInputSlot = Arc::new(Mutex::new(None));
+    if !matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    ) {
+        let query_keys: HashSet<String> = query_params.iter().map(|(k, _)| k.clone()).collect();
+        let slot = Arc::clone(&captured);
+        request.transform_input(move |input| {
+            if input.is_empty() {
+                return;
+            }
+            let only_query_keys =
+                !query_keys.is_empty() && input.keys().all(|k| query_keys.contains(k));
+            let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let should_replace = match guard.as_ref() {
+                None => true,
+                // Never let a query-only transform_input call overwrite previously captured body input.
+                Some((_, prev_only_query)) => !only_query_keys || *prev_only_query,
+            };
+            if should_replace {
+                *guard = Some((input.clone(), only_query_keys));
+            }
+        });
+    }
+    captured
+}
+
+fn extract_context_strings() -> BTreeMap<String, String> {
+    extract_redacted_context()
+        .into_iter()
+        .map(|(k, v)| {
+            let formatted = match v {
+                Value::String(s) => s,
+                other => cap_string(other.to_string()),
+            };
+            (k, formatted)
+        })
+        .collect()
+}
+
+fn capture_redirect(
+    store: &LensStore,
+    id: &str,
+    req: &RequestCapture,
+    status: u16,
+    headers: &HeaderMap,
+) -> Option<String> {
+    if !(300..400).contains(&status) {
+        return None;
+    }
+    let raw_location = headers
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|loc| !loc.is_empty())?;
+    store.record_redirect(RedirectInfo {
+        id: id.to_owned(),
+        method: &req.method,
+        path: &req.path,
+        status,
+        location: raw_location,
+        request_host: req.request_host.as_deref(),
+    });
+    Some(cap_string(redact_url(raw_location)))
+}
+
+#[derive(Default)]
+struct SessionState {
+    session_id: Option<String>,
+    session_data: Option<BTreeMap<String, Value>>,
+    auth_user: Option<Value>,
+    user_label: Option<String>,
+}
+
+fn extract_session_state(parts: &Parts) -> SessionState {
+    let Some(session) = parts.extensions.get::<Session>() else {
+        return SessionState::default();
+    };
+    let session_id = Some(cap_string(mask_session_id(&session.id())));
+    let raw_all = session.all();
+    let (auth_user, user_label) = extract_auth_from_session(&raw_all);
+    let session_data = Some(redact_json_map(raw_all));
+    SessionState {
+        session_id,
+        session_data,
+        auth_user,
+        user_label,
+    }
+}
+
+fn extract_auth_from_session(raw_all: &Map<String, Value>) -> (Option<Value>, Option<String>) {
+    let Some(Value::Object(guards)) = raw_all.get("_auth") else {
+        return (None, None);
+    };
+
+    let guard_entry = guards
+        .get("web")
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("id").filter(|v| !v.is_null()).map(|id| ("web", id)))
+        .or_else(|| {
+            guards.iter().find_map(|(name, v)| {
+                v.as_object()
+                    .and_then(|obj| obj.get("id"))
+                    .filter(|v| !v.is_null())
+                    .map(|id| (name.as_str(), id))
+            })
+        });
+
+    let Some((guard, id_val)) = guard_entry else {
+        return (None, None);
+    };
+
+    let redacted_id = redact_json_value(id_val.clone());
+    let id_display = match &redacted_id {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let auth_user = json!({
+        "guard": cap_string(guard.to_owned()),
+        "id": redacted_id,
+    });
+    let user_label = cap_string(format!("User #{id_display}"));
+    (Some(auth_user), Some(user_label))
+}
+
+enum InspectMode {
+    None,
+    InertiaJson,
+    JsonPreview,
+    Html,
+}
+
+fn classify_inspect_mode(
+    headers: &HeaderMap,
+    raw_content_type: &str,
+    status: u16,
+    policy: &InjectionPolicy,
+) -> InspectMode {
+    if policy.is_head
+        || (100..200).contains(&status)
+        || status == 204
+        || (300..400).contains(&status)
+        || !can_inspect(headers, policy.max_inspect_bytes)
+        || is_attachment(headers)
+    {
+        return InspectMode::None;
+    }
+
+    let is_json = is_json_content_type(raw_content_type);
+    if headers.contains_key("x-inertia") && is_json {
+        return InspectMode::InertiaJson;
+    }
+    if is_json {
+        return InspectMode::JsonPreview;
+    }
+    if policy.allow_html_inject && raw_content_type.to_ascii_lowercase().contains("text/html") {
+        return InspectMode::Html;
+    }
+    InspectMode::None
 }
 
 async fn instrument_response(
@@ -170,57 +505,126 @@ async fn instrument_response(
     policy: &InjectionPolicy,
     route_prefix: &str,
     extra_scripts: &[String],
-) -> (Response, u16, Option<String>) {
+    redacted_headers: &[String],
+) -> InstrumentedResponse {
     let mut http_response = response.into_http();
     let status = http_response.status().as_u16();
+    // Snapshot headers BEFORE Lens mutates them (injecting X-Lens-Id or stripping ETag/Content-Length).
+    let response_headers = sanitize_headers(http_response.headers(), redacted_headers);
 
     if let Ok(value) = HeaderValue::from_str(id) {
         http_response.headers_mut().insert(LENS_HEADER, value);
     }
 
-    if policy.is_head
-        || (100..200).contains(&status)
-        || status == 204
-        || (300..400).contains(&status)
-        || !can_inspect(http_response.headers(), policy.max_inspect_bytes)
-    {
-        return (Response::from_http(http_response), status, None);
-    }
+    let raw_content_type = header_str(http_response.headers(), &header::CONTENT_TYPE).trim();
+    let response_content_type =
+        (!raw_content_type.is_empty()).then(|| cap_string(raw_content_type.to_owned()));
+    let fallback_bytes = parse_content_length(http_response.headers()).unwrap_or(0);
+    let mode = classify_inspect_mode(http_response.headers(), raw_content_type, status, policy);
 
-    let content_type = header_str(http_response.headers(), &header::CONTENT_TYPE);
-    let is_inertia_json = http_response.headers().contains_key("x-inertia")
-        && content_type.contains("application/json");
-    let is_injectable_html = policy.allow_html_inject
-        && content_type.contains("text/html")
-        && !is_attachment(http_response.headers());
-
-    if !is_injectable_html && !is_inertia_json {
-        return (Response::from_http(http_response), status, None);
-    }
-
-    let (mut parts, body) = http_response.into_parts();
-    let bytes = match buffer_up_to(body, policy.max_inspect_bytes).await {
-        Ok(bytes) => bytes,
-        Err(passthrough) => return (rebuild_response(parts, passthrough), status, None),
-    };
-
-    if is_inertia_json {
-        let component = extract_inertia_component_from_json(&bytes);
-        return (
-            rebuild_response(parts, Body::from(bytes)),
+    if matches!(mode, InspectMode::None) {
+        return InstrumentedResponse::uninspected(
+            Response::from_http(http_response),
+            response_headers,
             status,
-            component,
+            fallback_bytes,
+            response_content_type,
         );
     }
 
+    let (parts, body) = http_response.into_parts();
+    let bytes = match buffer_up_to(body, policy.max_inspect_bytes).await {
+        Ok(bytes) => bytes,
+        Err(passthrough) => {
+            return InstrumentedResponse::uninspected(
+                rebuild_response(parts, passthrough),
+                response_headers,
+                status,
+                fallback_bytes,
+                response_content_type,
+            );
+        }
+    };
+
+    let response_bytes = bytes.len();
+    match mode {
+        InspectMode::InertiaJson => {
+            let (inertia_component, inertia_page) = extract_inertia_from_json(&bytes);
+            InstrumentedResponse {
+                response: rebuild_response(parts, Body::from(bytes)),
+                response_headers,
+                status,
+                inertia_component,
+                inertia_page,
+                response_bytes,
+                response_content_type,
+                response_preview: None,
+            }
+        }
+        InspectMode::JsonPreview => {
+            let response_preview = format_redacted_json_preview(&bytes);
+            InstrumentedResponse {
+                response: rebuild_response(parts, Body::from(bytes)),
+                response_headers,
+                status,
+                inertia_component: None,
+                inertia_page: None,
+                response_bytes,
+                response_content_type,
+                response_preview,
+            }
+        }
+        InspectMode::Html => instrument_html_response(
+            parts,
+            bytes,
+            HtmlMeta {
+                response_headers,
+                status,
+                response_bytes,
+                response_content_type,
+            },
+            route_prefix,
+            extra_scripts,
+        ),
+        InspectMode::None => unreachable!(),
+    }
+}
+
+struct HtmlMeta {
+    response_headers: BTreeMap<String, Vec<String>>,
+    status: u16,
+    response_bytes: usize,
+    response_content_type: Option<String>,
+}
+
+fn instrument_html_response(
+    mut parts: Parts,
+    bytes: Vec<u8>,
+    meta: HtmlMeta,
+    route_prefix: &str,
+    extra_scripts: &[String],
+) -> InstrumentedResponse {
+    let HtmlMeta {
+        response_headers,
+        status,
+        response_bytes,
+        response_content_type,
+    } = meta;
     match String::from_utf8(bytes) {
         Ok(html) => {
-            let component = extract_inertia_component_from_html(&html);
-            let nonce = extract_csp_nonce(&parts.headers);
-            let Some(injected) =
-                inject_scripts(&html, route_prefix, extra_scripts, nonce.as_deref())
-            else {
-                return (rebuild_response(parts, Body::from(html)), status, component);
+            let (inertia_component, inertia_page) = extract_inertia_from_html(&html);
+            let nonces = extract_csp_nonces(&parts.headers);
+            let Some(injected) = inject_scripts(&html, route_prefix, extra_scripts, &nonces) else {
+                return InstrumentedResponse {
+                    response: rebuild_response(parts, Body::from(html)),
+                    response_headers,
+                    status,
+                    inertia_component,
+                    inertia_page,
+                    response_bytes,
+                    response_content_type,
+                    response_preview: None,
+                };
             };
 
             parts.headers.remove(header::CONTENT_LENGTH);
@@ -231,16 +635,23 @@ async fn instrument_response(
             if let Ok(len) = HeaderValue::from_str(&injected.len().to_string()) {
                 parts.headers.insert(header::CONTENT_LENGTH, len);
             }
-            (
-                rebuild_response(parts, Body::from(injected)),
+            InstrumentedResponse {
+                response: rebuild_response(parts, Body::from(injected)),
+                response_headers,
                 status,
-                component,
-            )
+                inertia_component,
+                inertia_page,
+                response_bytes,
+                response_content_type,
+                response_preview: None,
+            }
         }
-        Err(err) => (
+        Err(err) => InstrumentedResponse::uninspected(
             rebuild_response(parts, Body::from(err.into_bytes())),
+            response_headers,
             status,
-            None,
+            response_bytes,
+            response_content_type,
         ),
     }
 }
@@ -252,7 +663,7 @@ async fn buffer_up_to(body: Body, limit: usize) -> Result<Vec<u8>, Body> {
 
     while let Some(item) = stream.next().await {
         match item {
-            Ok(chunk) if buf.len().saturating_add(chunk.len()) <= limit => {
+            Ok(chunk) if chunk.len() <= limit.saturating_sub(buf.len()) => {
                 buf.extend_from_slice(&chunk);
             }
             overflow_or_err => {
@@ -280,15 +691,94 @@ fn can_inspect(headers: &HeaderMap, max_inspect_bytes: usize) -> bool {
         return false;
     }
 
-    if header_str(headers, &header::CONTENT_TYPE).contains("text/event-stream") {
+    if header_str(headers, &header::CONTENT_TYPE)
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+    {
         return false;
     }
 
+    parse_content_length(headers).is_none_or(|len| len <= max_inspect_bytes)
+}
+
+fn parse_content_length(headers: &HeaderMap) -> Option<usize> {
     headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<usize>().ok())
-        .is_none_or(|len| len <= max_inspect_bytes)
+        .and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+fn is_json_content_type(content_type: &str) -> bool {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    media_type == "application/json" || media_type.ends_with("+json")
+}
+
+struct BoundedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl BoundedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(4096)),
+            limit,
+            truncated: false,
+        }
+    }
+
+    fn into_string(mut self) -> String {
+        if self.truncated {
+            let max_prefix = self.limit.saturating_sub(TRUNCATED_SUFFIX.len());
+            self.buf.truncate(max_prefix);
+            while !self.buf.is_empty() && std::str::from_utf8(&self.buf).is_err() {
+                self.buf.pop();
+            }
+            let mut out = String::from_utf8(self.buf).unwrap_or_default();
+            out.push_str(TRUNCATED_SUFFIX);
+            out
+        } else {
+            String::from_utf8(self.buf).unwrap_or_default()
+        }
+    }
+}
+
+impl io::Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.truncated {
+            return Err(io::Error::other("bounded writer limit reached"));
+        }
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if data.len() <= remaining {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        } else {
+            self.buf.extend_from_slice(&data[..remaining]);
+            self.truncated = true;
+            Err(io::Error::other("bounded writer limit reached"))
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn format_redacted_json_preview(bytes: &[u8]) -> Option<String> {
+    let parsed: Value = serde_json::from_slice(bytes).ok()?;
+    let redacted = redact_json_value(parsed);
+    let mut writer = BoundedWriter::new(MAX_STRING_BYTES);
+    match serde_json::to_writer_pretty(&mut writer, &redacted) {
+        Ok(()) => Some(writer.into_string()),
+        Err(_) if writer.truncated => Some(writer.into_string()),
+        Err(_) => None,
+    }
 }
 
 fn is_attachment(headers: &HeaderMap) -> bool {
@@ -304,19 +794,93 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &HeaderName) -> &'a str {
         .unwrap_or_default()
 }
 
+fn parse_route_param_segment(segment: &str) -> Option<(&str, bool)> {
+    if let Some(inner) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        let (is_wildcard, rest) = inner
+            .strip_prefix('*')
+            .map_or((false, inner), |s| (true, s));
+        let name = rest.split(':').next().unwrap_or(rest);
+        let name = name.strip_suffix('?').unwrap_or(name);
+        return (!name.is_empty()).then_some((name, is_wildcard));
+    }
+    if let Some(name) = segment.strip_prefix(':') {
+        return (!name.is_empty()).then_some((name, false));
+    }
+    if let Some(name) = segment.strip_prefix('*') {
+        return (!name.is_empty()).then_some((name, true));
+    }
+    None
+}
+
+fn redact_path_for_route(raw_path: &str, route_uri: Option<&str>) -> String {
+    let Some(route_uri) = route_uri else {
+        return scrub_secret_text(raw_path);
+    };
+    let route_segments: Vec<&str> = route_uri.split('/').collect();
+    let path_segments: Vec<&str> = raw_path.split('/').collect();
+    let mut out = Vec::with_capacity(path_segments.len());
+
+    for (idx, seg) in path_segments.iter().enumerate() {
+        if let Some(route_seg) = route_segments.get(idx)
+            && let Some((param_name, is_wildcard)) = parse_route_param_segment(route_seg)
+            && is_sensitive_key(param_name)
+        {
+            out.push(Cow::Borrowed(REDACTED));
+            if is_wildcard {
+                break;
+            }
+            continue;
+        }
+        out.push(Cow::Owned(scrub_secret_text(seg)));
+    }
+
+    out.join("/")
+}
+
 fn extract_route(request: &Request) -> RouteMeta {
     request.current_route().map_or(
         RouteMeta {
             uri: None,
             handler: None,
+            domain: None,
             params: Vec::new(),
         },
         |route| RouteMeta {
             uri: Some(route.uri().to_owned()),
             handler: Some(route.handler().to_owned()),
-            params: route.params().to_vec(),
+            domain: route.domain().map(ToOwned::to_owned),
+            params: route
+                .params()
+                .iter()
+                .map(|(k, v)| {
+                    if is_sensitive_key(k) {
+                        (k.clone(), REDACTED.to_owned())
+                    } else {
+                        (k.clone(), cap_string(scrub_secret_text(v)))
+                    }
+                })
+                .collect(),
         },
     )
+}
+
+fn lookup_route_middleware(store: &LensStore, method: &str, meta: &RouteMeta) -> Vec<String> {
+    let (Some(uri), Some(handler)) = (meta.uri.as_deref(), meta.handler.as_deref()) else {
+        return Vec::new();
+    };
+    let Some(routes) = store.routes() else {
+        return Vec::new();
+    };
+    routes
+        .iter()
+        .find(|info| {
+            info.uri == uri
+                && info.handler == handler
+                && info.domain.as_deref() == meta.domain.as_deref()
+                && (info.methods.is_empty()
+                    || info.methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
+        })
+        .map_or_default(|info| info.middleware.clone())
 }
 
 pub(crate) fn matches_path_prefix(path: &str, prefix: &str) -> bool {
@@ -339,200 +903,78 @@ pub(crate) fn should_skip(path: &str, route_prefix: &str, extra_skip: &[String])
             .any(|prefix| matches_path_prefix(path, prefix))
 }
 
-fn decode_percent_ascii(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CspNonces {
+    pub(crate) script: Option<String>,
+    pub(crate) style: Option<String>,
 }
 
-const fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+fn parse_nonce_token(token: &str) -> Option<&str> {
+    if token.len() <= "'nonce-'".len() || !token.ends_with('\'') {
+        return None;
     }
+    if !token.as_bytes()[..7].eq_ignore_ascii_case(b"'nonce-") {
+        return None;
+    }
+    let rest = &token[7..token.len() - 1];
+    if rest.is_empty() {
+        return None;
+    }
+    rest.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+        .then_some(rest)
 }
 
-fn is_sensitive_key(key: &str) -> bool {
-    if matches!(
-        key,
-        "cookie"
-            | "set-cookie"
-            | "authorization"
-            | "proxy-authorization"
-            | "x-csrf-token"
-            | "x-xsrf-token"
-            | "x-api-key"
-            | "api-key"
-            | "x-auth-token"
-    ) {
-        return true;
-    }
-
-    if key.split(['-', '_', '.', '[', ']']).any(|seg| {
-        matches!(
-            seg,
-            "auth"
-                | "authorization"
-                | "bearer"
-                | "code"
-                | "credential"
-                | "credentials"
-                | "csrf"
-                | "jwt"
-                | "key"
-                | "oauth"
-                | "pass"
-                | "passwd"
-                | "password"
-                | "pwd"
-                | "secret"
-                | "session"
-                | "sig"
-                | "signature"
-                | "token"
-                | "xsrf"
-        )
-    }) {
-        return true;
-    }
-
-    [
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "apikey",
-        "api-key",
-        "api_key",
-        "session",
-        "signature",
-        "credential",
-        "csrf",
-        "xsrf",
-    ]
-    .iter()
-    .any(|needle| key.contains(needle))
-}
-
-fn redact_url_query(raw: &str) -> String {
-    let Some((before_q, rest)) = raw.split_once('?') else {
-        return raw.to_owned();
-    };
-    let (query, fragment) = match rest.split_once('#') {
-        Some((q, f)) => (q, Some(f)),
-        None => (rest, None),
-    };
-    let redacted = redact_query_string(query);
-    match fragment {
-        Some(f) => format!("{before_q}?{redacted}#{f}"),
-        None => format!("{before_q}?{redacted}"),
-    }
-}
-
-pub(crate) fn sanitize_headers(
-    headers: &HeaderMap,
-    extra_redacted: &[String],
-) -> BTreeMap<String, Vec<String>> {
-    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (name, value) in headers {
-        let key = name.as_str();
-        let redacted = is_sensitive_key(key) || extra_redacted.iter().any(|custom| custom == key);
-        let val = if redacted {
-            "[redacted]".to_owned()
-        } else {
-            let raw = String::from_utf8_lossy(value.as_bytes()).into_owned();
-            let sanitized = if matches!(key, "referer" | "location") {
-                redact_url_query(&raw)
-            } else {
-                raw
-            };
-            cap_string(sanitized)
-        };
-        map.entry(key.to_owned()).or_default().push(val);
-    }
-    map
-}
-
-pub(crate) fn redact_query_string(query: &str) -> String {
-    if query.is_empty() {
-        return String::new();
-    }
-    query
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((k, _)) => {
-                let decoded = decode_percent_ascii(k).to_ascii_lowercase();
-                if is_sensitive_key(&decoded) {
-                    format!("{k}=[redacted]")
-                } else {
-                    pair.to_owned()
-                }
-            }
-            None => pair.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// Extracts a script CSP nonce preferring `script-src-elem`, then `script-src`, then `default-src`.
-pub(crate) fn extract_csp_nonce(headers: &HeaderMap) -> Option<String> {
+/// Extracts script and style CSP nonces respecting directive precedence:
+/// `script-src-elem` > `script-src` > `default-src` and
+/// `style-src-elem` > `style-src` > `default-src`.
+pub(crate) fn extract_csp_nonces(headers: &HeaderMap) -> CspNonces {
     let mut script_elem: Option<String> = None;
     let mut script_src: Option<String> = None;
+    let mut style_elem: Option<String> = None;
+    let mut style_src: Option<String> = None;
     let mut default_src: Option<String> = None;
 
     for raw in headers.get_all(&CSP_HEADER) {
         let Ok(csp) = raw.to_str() else {
             continue;
         };
-        for directive in csp.split(';') {
-            let mut tokens = directive.split_whitespace();
-            let Some(name) = tokens.next() else {
-                continue;
-            };
-            let target = if name.eq_ignore_ascii_case("script-src-elem") {
-                &mut script_elem
-            } else if name.eq_ignore_ascii_case("script-src") {
-                &mut script_src
-            } else if name.eq_ignore_ascii_case("default-src") {
-                &mut default_src
-            } else {
-                continue;
-            };
-            if target.is_some() {
-                continue;
-            }
-            for token in tokens {
-                if let Some(rest) = token
-                    .strip_prefix("'nonce-")
-                    .and_then(|s| s.strip_suffix('\''))
-                    && !rest.is_empty()
-                    && rest.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
-                    })
-                {
-                    *target = Some(rest.to_owned());
-                    break;
+        for policy in csp.split(',') {
+            for directive in policy.split(';') {
+                let mut tokens = directive.split_whitespace();
+                let Some(name) = tokens.next() else {
+                    continue;
+                };
+                let target = if name.eq_ignore_ascii_case("script-src-elem") {
+                    &mut script_elem
+                } else if name.eq_ignore_ascii_case("script-src") {
+                    &mut script_src
+                } else if name.eq_ignore_ascii_case("style-src-elem") {
+                    &mut style_elem
+                } else if name.eq_ignore_ascii_case("style-src") {
+                    &mut style_src
+                } else if name.eq_ignore_ascii_case("default-src") {
+                    &mut default_src
+                } else {
+                    continue;
+                };
+                if target.is_some() {
+                    continue;
+                }
+                for token in tokens {
+                    if let Some(nonce) = parse_nonce_token(token) {
+                        *target = Some(nonce.to_owned());
+                        break;
+                    }
                 }
             }
         }
     }
 
-    script_elem.or(script_src).or(default_src)
+    CspNonces {
+        script: script_elem.or(script_src).or_else(|| default_src.clone()),
+        style: style_elem.or(style_src).or(default_src),
+    }
 }
 
 fn escape_html_attr(value: &str) -> String {
@@ -550,12 +992,20 @@ fn escape_html_attr(value: &str) -> String {
     out
 }
 
-fn build_script_tags(route_prefix: &str, extra_scripts: &[String], nonce: Option<&str>) -> String {
-    let nonce_attr = nonce.map_or_else(String::new, |n| format!(" nonce=\"{n}\""));
+fn build_script_tags(route_prefix: &str, extra_scripts: &[String], nonces: &CspNonces) -> String {
+    let nonce_attr = nonces
+        .script
+        .as_deref()
+        .map_or_else(String::new, |n| format!(" nonce=\"{n}\""));
+    let style_nonce_attr = nonces
+        .style
+        .as_deref()
+        .filter(|s| nonces.script.as_deref() != Some(*s))
+        .map_or_else(String::new, |n| format!(" data-style-nonce=\"{n}\""));
     let version = env!("CARGO_PKG_VERSION");
     let escaped_prefix = escape_html_attr(route_prefix);
     let mut tags = format!(
-        r#"<script src="{CORE_SCRIPT_PATH}?v={version}" {SCRIPT_MARKER} data-endpoint="{escaped_prefix}"{nonce_attr} defer></script>"#
+        r#"<script src="{CORE_SCRIPT_PATH}?v={version}" {SCRIPT_MARKER} data-endpoint="{escaped_prefix}"{nonce_attr}{style_nonce_attr} defer></script>"#
     );
     for src in extra_scripts {
         let escaped_src = escape_html_attr(src);
@@ -571,7 +1021,7 @@ pub(crate) fn inject_scripts(
     html: &str,
     route_prefix: &str,
     extra_scripts: &[String],
-    nonce: Option<&str>,
+    nonces: &CspNonces,
 ) -> Option<String> {
     if html.contains(SCRIPT_MARKER) {
         return None;
@@ -583,7 +1033,7 @@ pub(crate) fn inject_scripts(
         return None;
     }
 
-    let tags = build_script_tags(route_prefix, extra_scripts, nonce);
+    let tags = build_script_tags(route_prefix, extra_scripts, nonces);
     Some(format!("{}{tags}\n{}", &html[..pos], &html[pos..]))
 }
 
@@ -620,43 +1070,136 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     }
 }
 
+fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_bytes.len())
+        .position(|window| window.eq_ignore_ascii_case(needle_bytes))
+}
+
 fn rfind_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
     let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return Some(haystack.len());
+    }
     haystack
         .as_bytes()
         .windows(needle_bytes.len())
         .rposition(|window| window.eq_ignore_ascii_case(needle_bytes))
 }
 
-fn extract_inertia_component_from_json(bytes: &[u8]) -> Option<String> {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()?
+fn extract_inertia_from_json(bytes: &[u8]) -> (Option<String>, Option<Value>) {
+    let Ok(parsed) = serde_json::from_slice::<Value>(bytes) else {
+        return (None, None);
+    };
+    let Some(component) = parsed
         .get("component")
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| cap_string(c.to_owned()))
+    else {
+        return (None, None);
+    };
+    let mut redacted = redact_json_value(parsed);
+    if let Value::Object(ref mut map) = redacted {
+        map.insert("payload_bytes".to_owned(), Value::from(bytes.len()));
+    }
+    (Some(component), Some(redacted))
 }
 
-pub(crate) fn extract_inertia_component_from_html(html: &str) -> Option<String> {
-    let marker = html.find("data-page=\"")?;
-    let attr_start = marker + "data-page=\"".len();
-    let rest = &html[attr_start..];
-    let attr_end = rest.find('"')?;
-    let attr_val = &rest[..attr_end];
+fn decode_html_attr_entities(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('&') {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp..];
+        let decoded = if let Some(tail) = after_amp
+            .strip_prefix("&quot;")
+            .or_else(|| after_amp.strip_prefix("&#34;"))
+            .or_else(|| after_amp.strip_prefix("&#x22;"))
+            .or_else(|| after_amp.strip_prefix("&#X22;"))
+        {
+            Some(('"', tail))
+        } else if let Some(tail) = after_amp
+            .strip_prefix("&apos;")
+            .or_else(|| after_amp.strip_prefix("&#039;"))
+            .or_else(|| after_amp.strip_prefix("&#39;"))
+            .or_else(|| after_amp.strip_prefix("&#x27;"))
+            .or_else(|| after_amp.strip_prefix("&#X27;"))
+        {
+            Some(('\'', tail))
+        } else if let Some(tail) = after_amp.strip_prefix("&lt;") {
+            Some(('<', tail))
+        } else if let Some(tail) = after_amp.strip_prefix("&gt;") {
+            Some(('>', tail))
+        } else {
+            after_amp.strip_prefix("&amp;").map(|tail| ('&', tail))
+        };
+        if let Some((ch, tail)) = decoded {
+            out.push(ch);
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after_amp[1..];
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
 
-    if attr_val.contains("&quot;") || attr_val.starts_with('{') {
-        let unescaped = attr_val
-            .replace("&quot;", "\"")
-            .replace("&#039;", "'")
-            .replace("&#39;", "'")
-            .replace("&amp;", "&");
-        return extract_inertia_component_from_json(unescaped.as_bytes());
+pub(crate) fn extract_inertia_from_html(html: &str) -> (Option<String>, Option<Value>) {
+    let mut cursor = html;
+    while let Some(marker) = find_ascii_ignore_case(cursor, "data-page=") {
+        let after_eq = &cursor[marker + "data-page=".len()..];
+        let mut chars = after_eq.chars();
+        let Some(quote @ ('"' | '\'')) = chars.next() else {
+            cursor = after_eq;
+            continue;
+        };
+        let rest = chars.as_str();
+        let Some(attr_end) = rest.find(quote) else {
+            break;
+        };
+        let attr_val = &rest[..attr_end];
+        let after_attr = &rest[attr_end + quote.len_utf8()..];
+
+        if attr_val.contains("&quot;")
+            || attr_val.contains("&#34;")
+            || attr_val.contains("&#x22;")
+            || attr_val.trim_start().starts_with('{')
+        {
+            let unescaped = decode_html_attr_entities(attr_val);
+            let extracted = extract_inertia_from_json(unescaped.as_bytes());
+            if extracted.0.is_some() {
+                return extracted;
+            }
+        } else if let Some(body_start) = after_attr.find('>').map(|idx| idx + 1)
+            && let Some(body_end) = find_ascii_ignore_case(&after_attr[body_start..], "</script>")
+        {
+            let json_text = after_attr[body_start..body_start + body_end].trim();
+            let extracted = extract_inertia_from_json(json_text.as_bytes());
+            if extracted.0.is_some() {
+                return extracted;
+            }
+        }
+
+        cursor = after_attr;
     }
 
-    let after_attr = &rest[attr_end + 1..];
-    let body_start = after_attr.find('>')? + 1;
-    let body_end = after_attr[body_start..].find("</script>")?;
-    let json_text = after_attr[body_start..body_start + body_end].trim();
-    extract_inertia_component_from_json(json_text.as_bytes())
+    (None, None)
+}
+
+#[cfg(test)]
+pub(crate) fn extract_inertia_component_from_html(html: &str) -> Option<String> {
+    extract_inertia_from_html(html).0
 }
 
 #[cfg(test)]
@@ -666,31 +1209,44 @@ mod tests {
     #[test]
     fn injects_before_closing_body_and_skips_fragments_strings_and_comments() {
         let html = "<html><BODY><h1>Hi</h1></BODY></html>";
+        let nonces = CspNonces {
+            script: Some("abc123".to_owned()),
+            style: Some("sty456".to_owned()),
+        };
         let injected = inject_scripts(
             html,
             "/_lens",
             &[r#"/ext.js?a=1&b="2""#.to_owned()],
-            Some("abc123"),
+            &nonces,
         )
         .unwrap();
         assert!(injected.contains(SCRIPT_MARKER));
         assert!(injected.contains(r#"nonce="abc123""#));
+        assert!(injected.contains(r#"data-style-nonce="sty456""#));
         assert!(injected.contains(r#"src="/ext.js?a=1&amp;b=&quot;2&quot;""#));
         assert!(injected.ends_with("</BODY></html>"));
-        assert!(inject_scripts(&injected, "/_lens", &[], None).is_none());
+        assert!(inject_scripts(&injected, "/_lens", &[], &CspNonces::default()).is_none());
 
-        assert!(inject_scripts("<li>fragment</li>", "/_lens", &[], None).is_none());
+        assert!(
+            inject_scripts("<li>fragment</li>", "/_lens", &[], &CspNonces::default()).is_none()
+        );
         assert!(
             inject_scripts(
                 r#"<html><body><script>const s = "</body>";</script>"#,
                 "/_lens",
                 &[],
-                None
+                &CspNonces::default(),
             )
             .is_none()
         );
         assert!(
-            inject_scripts("<html><body><!-- </body> --></html>", "/_lens", &[], None).is_none()
+            inject_scripts(
+                "<html><body><!-- </body> --></html>",
+                "/_lens",
+                &[],
+                &CspNonces::default(),
+            )
+            .is_none()
         );
     }
 
@@ -708,18 +1264,25 @@ mod tests {
         headers.append(
             CSP_HEADER,
             HeaderValue::from_static(
-                "default-src 'nonce-Default1'; script-src-attr 'nonce-AttrOnly'; script-src 'nonce-Script2'",
+                "default-src 'NONCE-Default1'; script-src-attr 'nonce-AttrOnly'; script-src 'nonce-Script2'; style-src 'nonce-Style1'",
             ),
         );
-        assert_eq!(extract_csp_nonce(&headers).as_deref(), Some("Script2"));
+        let nonces = extract_csp_nonces(&headers);
+        assert_eq!(nonces.script.as_deref(), Some("Script2"));
+        assert_eq!(nonces.style.as_deref(), Some("Style1"));
 
         headers.append(
             CSP_HEADER,
-            HeaderValue::from_static("script-src-elem 'nonce-Elem3'"),
+            HeaderValue::from_static(
+                "script-src-elem 'nonce-Elem3'; style-src-elem 'NONCE-StyleElem2'",
+            ),
         );
-        assert_eq!(extract_csp_nonce(&headers).as_deref(), Some("Elem3"));
+        let nonces = extract_csp_nonces(&headers);
+        assert_eq!(nonces.script.as_deref(), Some("Elem3"));
+        assert_eq!(nonces.style.as_deref(), Some("StyleElem2"));
 
-        let script_html = r#"<script data-page="root" type="application/json">{"component":"Users/Index"}</script>"#;
+        // Scans past non-Inertia pagination `data-page="2"` and supports uppercase `</SCRIPT>`
+        let script_html = r#"<a data-page="2">Next</a><script data-page="root" type="application/json">{"component":"Users/Index"}</SCRIPT>"#;
         assert_eq!(
             extract_inertia_component_from_html(script_html).as_deref(),
             Some("Users/Index")
@@ -730,6 +1293,15 @@ mod tests {
             extract_inertia_component_from_html(div_html).as_deref(),
             Some("O'Reilly & Co")
         );
+
+        let single_quoted = r#"<div id="app" data-page='{"component":"Users/O&#x27;Neil"}'></div>"#;
+        assert_eq!(
+            extract_inertia_component_from_html(single_quoted).as_deref(),
+            Some("Users/O'Neil")
+        );
+
+        // Objects without a non-empty `component` are ignored.
+        assert_eq!(extract_inertia_from_json(br#"{"props":{}}"#), (None, None));
     }
 
     #[test]
@@ -768,5 +1340,164 @@ mod tests {
             ),
             "page=2&author=dennis&api_key=[redacted]&tok%65n=[redacted]&code=[redacted]&sig=[redacted]&pwd=[redacted]"
         );
+    }
+
+    #[test]
+    fn extracts_full_redacted_inertia_page_from_json_and_html() {
+        let raw_json = br#"{"component":"Users/Show","url":"/users/42?token=secret&page=1","version":"v1","props":{"auth":{"user":{"name":"Dennis","password":"pw"}},"api_key":"live"}}"#;
+        let (component, page) = extract_inertia_from_json(raw_json);
+        assert_eq!(component.as_deref(), Some("Users/Show"));
+        let page = page.expect("inertia page");
+        assert_eq!(page["component"], "Users/Show");
+        assert_eq!(page["url"], "/users/42?token=[redacted]&page=1");
+        assert_eq!(page["props"]["auth"]["user"]["name"], "Dennis");
+        assert_eq!(page["props"]["auth"]["user"]["password"], "[redacted]");
+        assert_eq!(page["props"]["api_key"], "[redacted]");
+        assert_eq!(page["payload_bytes"], raw_json.len());
+
+        let html = r#"<html><body><script data-page="app" type="application/json">{"component":"Dashboard","props":{"secret":"shh","count":3}}</script></body></html>"#;
+        let (html_component, html_page) = extract_inertia_from_html(html);
+        assert_eq!(html_component.as_deref(), Some("Dashboard"));
+        let html_page = html_page.expect("html inertia page");
+        assert_eq!(html_page["props"]["secret"], "[redacted]");
+        assert_eq!(html_page["props"]["count"], 3);
+        assert!(html_page["payload_bytes"].as_u64().is_some_and(|n| n > 0));
+    }
+
+    #[test]
+    fn classifies_json_content_types_and_formats_redacted_preview() {
+        assert!(is_json_content_type("application/json"));
+        assert!(is_json_content_type("Application/JSON; charset=utf-8"));
+        assert!(is_json_content_type("application/problem+json"));
+        assert!(is_json_content_type(
+            "application/vnd.api+json; charset=utf-8"
+        ));
+        assert!(!is_json_content_type("text/html; charset=utf-8"));
+        assert!(!is_json_content_type("text/plain"));
+
+        let preview = format_redacted_json_preview(
+            br#"{"ok":true,"password":"secret","nested":{"token":"abc","count":2}}"#,
+        )
+        .expect("valid json preview");
+        let reparsed: Value = serde_json::from_str(&preview).expect("pretty json");
+        assert_eq!(reparsed["ok"], true);
+        assert_eq!(reparsed["password"], "[redacted]");
+        assert_eq!(reparsed["nested"]["token"], "[redacted]");
+        assert_eq!(reparsed["nested"]["count"], 2);
+        assert!(format_redacted_json_preview(b"not-json").is_none());
+    }
+
+    #[test]
+    fn extracts_auth_user_and_label_from_session_without_fingerprint() {
+        let mut session_map = Map::new();
+        session_map.insert(
+            "_auth".to_owned(),
+            json!({
+                "web": {
+                    "id": 42,
+                    "fingerprint": "secret-fingerprint"
+                }
+            }),
+        );
+        let (auth_user, label) = extract_auth_from_session(&session_map);
+        assert_eq!(auth_user, Some(json!({ "guard": "web", "id": 42 })));
+        assert_eq!(label.as_deref(), Some("User #42"));
+
+        let mut custom_guard = Map::new();
+        custom_guard.insert(
+            "_auth".to_owned(),
+            json!({
+                "admin": {
+                    "id": "usr_abc",
+                    "fingerprint": "secret-fp"
+                }
+            }),
+        );
+        let (admin_user, admin_label) = extract_auth_from_session(&custom_guard);
+        assert_eq!(
+            admin_user,
+            Some(json!({ "guard": "admin", "id": "usr_abc" }))
+        );
+        assert_eq!(admin_label.as_deref(), Some("User #usr_abc"));
+
+        let mut null_web_fallback = Map::new();
+        null_web_fallback.insert(
+            "_auth".to_owned(),
+            json!({
+                "web": { "id": null },
+                "api": { "id": 99 }
+            }),
+        );
+        let (api_user, api_label) = extract_auth_from_session(&null_web_fallback);
+        assert_eq!(api_user, Some(json!({ "guard": "api", "id": 99 })));
+        assert_eq!(api_label.as_deref(), Some("User #99"));
+
+        let empty = Map::new();
+        assert_eq!(extract_auth_from_session(&empty), (None, None));
+
+        // Secret-bearing user IDs are redacted BEFORE formatting `user_label`.
+        let mut secret_id = Map::new();
+        secret_id.insert(
+            "_auth".to_owned(),
+            json!({
+                "web": { "id": "Bearer super_secret_token" }
+            }),
+        );
+        let (redacted_user, redacted_label) = extract_auth_from_session(&secret_id);
+        assert_eq!(
+            redacted_user,
+            Some(json!({ "guard": "web", "id": "Bearer [redacted]" }))
+        );
+        assert_eq!(redacted_label.as_deref(), Some("User #Bearer [redacted]"));
+    }
+
+    #[test]
+    fn redacts_sensitive_route_segments_and_handles_comma_csp_and_equal_nonces() {
+        assert_eq!(
+            redact_path_for_route(
+                "/reset-password/secret-reset-tok/confirm/42",
+                Some("/reset-password/{token}/confirm/{id}")
+            ),
+            "/reset-password/[redacted]/confirm/42"
+        );
+        assert_eq!(
+            redact_path_for_route("/users/sk_live_12345abc", Some("/users/{id}")),
+            "/users/[redacted]"
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.append(
+            CSP_HEADER,
+            HeaderValue::from_static(
+                "default-src 'self', script-src 'nonce-SameNonce'; style-src 'nonce-SameNonce'",
+            ),
+        );
+        let nonces = extract_csp_nonces(&headers);
+        assert_eq!(nonces.script.as_deref(), Some("SameNonce"));
+        assert_eq!(nonces.style.as_deref(), Some("SameNonce"));
+
+        let injected = inject_scripts("<html><body></body></html>", "/_lens", &[], &nonces)
+            .expect("injected html");
+        assert!(injected.contains(r#"nonce="SameNonce""#));
+        assert!(
+            !injected.contains("data-style-nonce"),
+            "data-style-nonce should be omitted when style nonce equals script nonce"
+        );
+
+        // Single-pass HTML entity decoder does not double-decode `&amp;quot;`.
+        assert_eq!(decode_html_attr_entities("plain"), Cow::Borrowed("plain"));
+        assert_eq!(
+            decode_html_attr_entities("&amp;quot;&lt;&gt;&#x27;"),
+            "&quot;<>'"
+        );
+    }
+
+    #[test]
+    fn bounded_json_preview_caps_large_payloads() {
+        let large = json!({ "data": "x".repeat(MAX_STRING_BYTES * 2) });
+        let bytes = serde_json::to_vec(&large).unwrap();
+        let preview = format_redacted_json_preview(&bytes).expect("bounded preview");
+        assert!(preview.len() <= MAX_STRING_BYTES);
+        assert!(preview.ends_with(TRUNCATED_SUFFIX));
     }
 }
