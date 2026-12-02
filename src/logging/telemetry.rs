@@ -373,14 +373,14 @@ mod tests {
     use tracing_subscriber::{Layer, Registry};
 
     use super::*;
-    use crate::logging::{LensLogLayer, build_env_filter};
+    use crate::logging::{ToolbarLogLayer, build_env_filter};
     use crate::store::{MessageLevel, RequestScope};
 
     #[tokio::test]
     async fn captures_cache_telemetry_and_preserves_cache_warnings_in_messages() {
         let scope = RequestScope::new_for_test();
         let subscriber = Registry::default()
-            .with(LensLogLayer::new().with_filter(build_env_filter(Some("debug"), "info")));
+            .with(ToolbarLogLayer::new().with_filter(build_env_filter(Some("debug"), "info")));
 
         scope
             .run(async {
@@ -479,7 +479,7 @@ mod tests {
     async fn captures_outbound_http_calls_with_query_redaction() {
         let scope = RequestScope::new_for_test();
         let subscriber = Registry::default()
-            .with(LensLogLayer::new().with_filter(build_env_filter(Some("debug"), "info")));
+            .with(ToolbarLogLayer::new().with_filter(build_env_filter(Some("debug"), "info")));
 
         scope
             .run(async {
@@ -554,7 +554,7 @@ mod tests {
     async fn captures_and_merges_mail_telemetry_without_hiding_warnings() {
         let scope = RequestScope::new_for_test();
         let subscriber = Registry::default()
-            .with(LensLogLayer::new().with_filter(build_env_filter(Some("debug"), "info")));
+            .with(ToolbarLogLayer::new().with_filter(build_env_filter(Some("debug"), "info")));
 
         scope
             .run(async {
@@ -639,7 +639,7 @@ mod tests {
     async fn captures_and_merges_sms_telemetry() {
         let scope = RequestScope::new_for_test();
         let subscriber = Registry::default()
-            .with(LensLogLayer::new().with_filter(build_env_filter(Some("debug"), "info")));
+            .with(ToolbarLogLayer::new().with_filter(build_env_filter(Some("debug"), "info")));
 
         scope
             .run(async {
@@ -677,7 +677,7 @@ mod tests {
     async fn captures_view_rendered_events_and_suppresses_debug_from_messages() {
         let scope = RequestScope::new_for_test();
         let subscriber = Registry::default()
-            .with(LensLogLayer::new().with_filter(build_env_filter(Some("debug"), "info")));
+            .with(ToolbarLogLayer::new().with_filter(build_env_filter(Some("debug"), "info")));
 
         scope
             .run(async {
@@ -707,7 +707,7 @@ mod tests {
     async fn redacts_sensitive_tracing_fields_and_mail_previews() {
         let scope = RequestScope::new_for_test();
         let subscriber = Registry::default()
-            .with(LensLogLayer::new().into_filtered_layer(Some("debug"), "info"));
+            .with(ToolbarLogLayer::new().into_filtered_layer(Some("debug"), "info"));
 
         scope
             .run(async {
@@ -778,7 +778,7 @@ mod tests {
     async fn validates_http_client_fields_and_fallback() {
         let scope = RequestScope::new_for_test();
         let subscriber = Registry::default()
-            .with(LensLogLayer::new().into_filtered_layer(Some("debug"), "info"));
+            .with(ToolbarLogLayer::new().into_filtered_layer(Some("debug"), "info"));
 
         scope
             .run(async {

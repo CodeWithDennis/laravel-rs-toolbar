@@ -1,7 +1,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 //! Extensible developer inspector toolbar for `laravel-rust`.
 //!
-//! `laravel-rust-lens` injects a collapsible, Shadow-DOM-isolated developer toolbar
+//! `laravel-rs-toolbar` injects a collapsible, Shadow-DOM-isolated developer toolbar
 //! into local HTML pages and ships with 13 built-in collectors:
 //!
 //! - **Timeline** ([`TimelineCollector`]) — chronological waterfall combining manual [`measure`]
@@ -25,25 +25,25 @@
 //!   session `_auth`, or redacted Inertia `props.auth.user` fallback.
 //! - **Context** ([`ContextCollector`]) — redacted `laravel::context` key-value pairs.
 //!
-//! Additional DX features include clickable IDE source links (`LENS_EDITOR` / `LENS_EDITOR_BASE_PATH`),
-//! optional disk persistence across restarts (`LENS_PERSIST_DIR`), and custom [`Collector`] tabs.
+//! Additional DX features include clickable IDE source links (`TOOLBAR_EDITOR` / `TOOLBAR_EDITOR_BASE_PATH`),
+//! optional disk persistence across restarts (`TOOLBAR_PERSIST_DIR`), and custom [`Collector`] tabs.
 //!
 //! # Quick start
 //!
-//! Register [`LensServiceProvider`] on your `laravel-rust` application:
+//! Register [`ToolbarServiceProvider`] on your `laravel-rust` application:
 //!
 //! ```no_run
 //! use laravel::Application;
-//! use laravel_rust_lens::LensServiceProvider;
+//! use laravel_rs_toolbar::ToolbarServiceProvider;
 //!
 //! let _app = Application::configure()
 //!     .with_providers(|providers| {
-//!         providers.add(LensServiceProvider::default());
+//!         providers.add(ToolbarServiceProvider::default());
 //!     })
 //!     .create();
 //! ```
 //!
-//! When disabled (`APP_DEBUG=false`, `APP_ENV != local`, or `LENS_ENABLED=false`), the
+//! When disabled (`APP_DEBUG=false`, `APP_ENV != local`, or `TOOLBAR_ENABLED=false`), the
 //! provider registers no middleware, routes, or assets.
 //!
 //! # Recording telemetry
@@ -62,7 +62,7 @@
 //!
 //! # Feature flags
 //!
-//! - `database` — enables `QueriesCollector`, SQL query capture, and `POST /_lens/explain`
+//! - `database` — enables `QueriesCollector`, SQL query capture, and `POST /_toolbar/explain`
 //!   via `laravel-rust/database` (combine with your app's driver feature, or enable
 //!   `database-sqlite`, `database-postgres`, or `database-mysql`).
 
@@ -96,33 +96,33 @@ pub use crate::collector::{
     MailCollector, MessagesCollector, RegisterContext, RequestHeadersCollector, RequestSnapshot,
     RouteCollector, SessionCollector, TimelineCollector, ViewsCollector,
 };
-pub use crate::config::LensConfig;
-pub use crate::logging::LensLogLayer;
+pub use crate::config::ToolbarConfig;
+pub use crate::logging::ToolbarLogLayer;
 pub use crate::store::{
     Authorizer, CacheOperation, CapturedBinding, CapturedCacheEvent, CapturedException,
-    CapturedHttpCall, CapturedMail, CapturedQuery, CapturedView, CollectorBadgeSummary,
-    LensMessage, LensMeta, LensStore, MailKind, MessageLevel, RequestProfile, RequestScope,
-    RequestSummary, RequestSummaryItem, RouteEntry, TimelineSpan, TracingSpan,
+    CapturedHttpCall, CapturedMail, CapturedQuery, CapturedView, CollectorBadgeSummary, MailKind,
+    MessageLevel, RequestProfile, RequestScope, RequestSummary, RequestSummaryItem, RouteEntry,
+    TimelineSpan, ToolbarMessage, ToolbarMeta, ToolbarStore, TracingSpan,
 };
 
 use crate::collector::{DynCollector, LogCaptureRegistration, default_collectors};
 use crate::logging::CaptureFlags;
-use crate::middleware::LensMiddleware;
+use crate::middleware::ToolbarMiddleware;
 use crate::persistence::DiskPersistence;
 use crate::store::{StoreOptions, active_scope, default_authorizer};
 
-/// Service provider that wires the Lens store, middleware, routes,
+/// Service provider that wires the Toolbar store, middleware, routes,
 /// embedded UI asset, and registered [`Collector`] hooks into a `laravel-rust` app.
-pub struct LensServiceProvider {
+pub struct ToolbarServiceProvider {
     collectors: Vec<Arc<dyn DynCollector>>,
     authorizer: Option<Authorizer>,
     redacted_headers: Vec<String>,
 }
 
-impl fmt::Debug for LensServiceProvider {
+impl fmt::Debug for ToolbarServiceProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ids: Vec<_> = self.collectors.iter().map(|c| c.id()).collect();
-        f.debug_struct("LensServiceProvider")
+        f.debug_struct("ToolbarServiceProvider")
             .field("collectors", &ids)
             .field("custom_authorizer", &self.authorizer.is_some())
             .field("redacted_headers", &self.redacted_headers)
@@ -130,13 +130,13 @@ impl fmt::Debug for LensServiceProvider {
     }
 }
 
-impl Default for LensServiceProvider {
+impl Default for ToolbarServiceProvider {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl LensServiceProvider {
+impl ToolbarServiceProvider {
     /// Creates a provider pre-loaded with the built-in collectors.
     #[must_use]
     pub fn new() -> Self {
@@ -181,7 +181,7 @@ impl LensServiceProvider {
         self
     }
 
-    /// Sets a custom authorization predicate for Lens JSON endpoints.
+    /// Sets a custom authorization predicate for Toolbar JSON endpoints.
     ///
     /// By default, only loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) — and, in
     /// `local` environments only, the host from `APP_URL` — are permitted, and non-loopback
@@ -212,13 +212,13 @@ impl LensServiceProvider {
     }
 }
 
-impl ServiceProvider for LensServiceProvider {
+impl ServiceProvider for ToolbarServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
-        config.set(LensConfig::from_env(env));
+        config.set(ToolbarConfig::from_env(env));
     }
 
     fn register(&self, app: &mut Registrar) {
-        let settings = app.config().section::<LensConfig>().clone();
+        let settings = app.config().section::<ToolbarConfig>().clone();
         if !settings.is_enabled(app.config()) {
             return;
         }
@@ -247,12 +247,12 @@ impl ServiceProvider for LensServiceProvider {
             persistence,
         };
 
-        let store = Arc::new(LensStore::new(
+        let store = Arc::new(ToolbarStore::new(
             store_options,
             self.collectors.clone(),
             authorizer,
         ));
-        app.instance_as::<LensStore>(Arc::clone(&store));
+        app.instance_as::<ToolbarStore>(Arc::clone(&store));
 
         let mut extra_scripts = Vec::new();
         let mut log_capture = LogCaptureRegistration::new();
@@ -271,7 +271,7 @@ impl ServiceProvider for LensServiceProvider {
         let mut redacted = settings.redacted_headers;
         redacted.extend(self.redacted_headers.iter().cloned());
 
-        let mw = LensMiddleware::new(
+        let mw = ToolbarMiddleware::new(
             Arc::clone(&store),
             settings.max_inspect_bytes,
             settings.route_prefix.clone(),
@@ -301,7 +301,7 @@ impl ServiceProvider for LensServiceProvider {
         let explain_path = format!("{prefix}/explain");
 
         app.routing()
-            .assets("lens", laravel::embed!("resources/assets"))
+            .assets("toolbar", laravel::embed!("resources/assets"))
             .routes(move |route| {
                 route.get(&list_path, routes::index);
                 route.get(&show_path, routes::show);
@@ -313,14 +313,14 @@ impl ServiceProvider for LensServiceProvider {
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
-        let Ok(store) = app.resolve::<LensStore>().await else {
+        let Ok(store) = app.resolve::<ToolbarStore>().await else {
             return Ok(());
         };
 
         if !app.config().app.env.is_local() {
             tracing::warn!(
                 env = %app.config().app.env,
-                "laravel-rust-lens is enabled outside the local environment"
+                "laravel-rs-toolbar is enabled outside the local environment"
             );
         }
 
@@ -342,7 +342,7 @@ struct LogCapturePlan {
 }
 
 fn compute_log_capture_plan(
-    settings: &LensConfig,
+    settings: &ToolbarConfig,
     log_capture: LogCaptureRegistration,
 ) -> Option<LogCapturePlan> {
     let capture = CaptureFlags {
@@ -371,8 +371,8 @@ fn compute_log_capture_plan(
 
 fn register_log_layer(
     app: &mut Registrar,
-    store: &LensStore,
-    settings: &LensConfig,
+    store: &ToolbarStore,
+    settings: &ToolbarConfig,
     log_capture: LogCaptureRegistration,
 ) {
     let Some(plan) = compute_log_capture_plan(settings, log_capture) else {
@@ -395,15 +395,15 @@ fn register_log_layer(
         .layer(layer.into_filtered_layer(plan.primary_filter.as_deref(), &fallback_level));
 }
 
-/// Populates the full application [`RouteTable`](laravel::routing::RouteTable) into Lens
+/// Populates the full application [`RouteTable`](laravel::routing::RouteTable) into Toolbar
 /// so the Routes explorer displays every registered route and its middleware stack immediately,
 /// even before requests hit them.
 ///
-/// Safe to call when Lens is disabled (becomes a no-op).
+/// Safe to call when Toolbar is disabled (becomes a no-op).
 pub async fn register_routes(app: &laravel::Application) {
     let routes = app.routes();
     app.scope(async || {
-        if let Ok(store) = laravel::resolve::<LensStore>().await {
+        if let Ok(store) = laravel::resolve::<ToolbarStore>().await {
             store.set_routes(routes);
         }
     })
@@ -412,14 +412,14 @@ pub async fn register_routes(app: &laravel::Application) {
 
 /// Returns a clone of the active [`RequestScope`], if called inside a profiled request.
 ///
-/// Useful for propagating Lens profiling across `tokio::spawn` or `laravel::task::spawn`
+/// Useful for propagating Toolbar profiling across `tokio::spawn` or `laravel::task::spawn`
 /// via [`RequestScope::run`] or [`in_current_request`].
 pub fn current_scope() -> Option<RequestScope> {
     active_scope(None)
 }
 
 /// Wraps `future` so telemetry recorded inside a spawned task flows into the caller's active
-/// Lens request. If called outside a profiled request, `future` runs unchanged.
+/// Toolbar request. If called outside a profiled request, `future` runs unchanged.
 pub fn in_current_request<F: Future>(future: F) -> impl Future<Output = F::Output> {
     let scope = active_scope(None);
     async move {
@@ -441,7 +441,7 @@ pub fn record<T: Serialize>(key: &'static str, value: T) {
     };
     match serde_json::to_value(value) {
         Ok(json) => scope.record_entry(key, json),
-        Err(err) => tracing::debug!(key, error = %err, "failed to serialize lens entry"),
+        Err(err) => tracing::debug!(key, error = %err, "failed to serialize toolbar entry"),
     }
 }
 
@@ -487,7 +487,7 @@ where
 mod tests {
     use super::*;
 
-    fn config_from_pairs(pairs: &[(&str, &str)]) -> LensConfig {
+    fn config_from_pairs(pairs: &[(&str, &str)]) -> ToolbarConfig {
         let mut env = Env::default();
         env.set(
             pairs
@@ -495,12 +495,12 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
         );
-        LensConfig::from_env(&env)
+        ToolbarConfig::from_env(&env)
     }
 
     fn plan_for_provider(
-        provider: &LensServiceProvider,
-        settings: &LensConfig,
+        provider: &ToolbarServiceProvider,
+        settings: &ToolbarConfig,
     ) -> Option<LogCapturePlan> {
         let mut reg = LogCaptureRegistration::new();
         for collector in &provider.collectors {
@@ -519,22 +519,22 @@ mod tests {
         let default_cfg = config_from_pairs(&[]);
 
         // 1. Default provider enables messages, telemetry, and spans.
-        let default_plan =
-            plan_for_provider(&LensServiceProvider::default(), &default_cfg).expect("default plan");
+        let default_plan = plan_for_provider(&ToolbarServiceProvider::default(), &default_cfg)
+            .expect("default plan");
         assert!(default_plan.capture.messages);
         assert!(default_plan.capture.telemetry);
         assert!(default_plan.capture.spans);
 
-        // 2. LENS_CAPTURE_LOGS=false disables messages while preserving telemetry & spans.
-        let no_logs_cfg = config_from_pairs(&[("LENS_CAPTURE_LOGS", "false")]);
-        let no_logs_plan = plan_for_provider(&LensServiceProvider::default(), &no_logs_cfg)
+        // 2. TOOLBAR_CAPTURE_LOGS=false disables messages while preserving telemetry & spans.
+        let no_logs_cfg = config_from_pairs(&[("TOOLBAR_CAPTURE_LOGS", "false")]);
+        let no_logs_plan = plan_for_provider(&ToolbarServiceProvider::default(), &no_logs_cfg)
             .expect("telemetry and spans still active");
         assert!(!no_logs_plan.capture.messages);
         assert!(no_logs_plan.capture.telemetry);
         assert!(no_logs_plan.capture.spans);
 
         // 3. CacheCollector-only enables telemetry only.
-        let cache_only = LensServiceProvider::empty().with_collector(CacheCollector::new());
+        let cache_only = ToolbarServiceProvider::empty().with_collector(CacheCollector::new());
         let cache_plan = plan_for_provider(&cache_only, &default_cfg).expect("cache telemetry");
         assert!(!cache_plan.capture.messages);
         assert!(cache_plan.capture.telemetry);
@@ -557,7 +557,7 @@ mod tests {
             None
         );
 
-        // 5. MessagesCollector::with_capture_spans(false) overrides LENS_CAPTURE_SPANS=true.
+        // 5. MessagesCollector::with_capture_spans(false) overrides TOOLBAR_CAPTURE_SPANS=true.
         let mut spans_override_reg = LogCaptureRegistration::new();
         spans_override_reg.capture.messages = true;
         spans_override_reg.capture.spans = true;
@@ -567,17 +567,17 @@ mod tests {
         assert!(spans_override_plan.capture.messages);
         assert!(!spans_override_plan.capture.spans);
 
-        // 6. LENS_CAPTURE_SPANS=false disables spans while keeping messages and telemetry.
-        let no_spans_cfg = config_from_pairs(&[("LENS_CAPTURE_SPANS", "false")]);
-        let no_spans_plan = plan_for_provider(&LensServiceProvider::default(), &no_spans_cfg)
+        // 6. TOOLBAR_CAPTURE_SPANS=false disables spans while keeping messages and telemetry.
+        let no_spans_cfg = config_from_pairs(&[("TOOLBAR_CAPTURE_SPANS", "false")]);
+        let no_spans_plan = plan_for_provider(&ToolbarServiceProvider::default(), &no_spans_cfg)
             .expect("messages and telemetry still active");
         assert!(no_spans_plan.capture.messages);
         assert!(no_spans_plan.capture.telemetry);
         assert!(!no_spans_plan.capture.spans);
 
-        // 7. LensServiceProvider::empty() registers no log layer at all.
+        // 7. ToolbarServiceProvider::empty() registers no log layer at all.
         assert_eq!(
-            plan_for_provider(&LensServiceProvider::empty(), &default_cfg),
+            plan_for_provider(&ToolbarServiceProvider::empty(), &default_cfg),
             None
         );
     }

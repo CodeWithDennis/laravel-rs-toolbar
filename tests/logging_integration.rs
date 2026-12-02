@@ -19,7 +19,7 @@ use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
 use tracing::Instrument;
 
-use laravel_rust_lens::LensServiceProvider;
+use laravel_rs_toolbar::ToolbarServiceProvider;
 
 fn register_routes(route: &mut laravel::routing::Router) {
     route.get("/full", || async {
@@ -41,7 +41,7 @@ fn register_routes(route: &mut laravel::routing::Router) {
 
         laravel::report(laravel::Error::msg("payment gateway timed out"));
 
-        let child = tokio::spawn(laravel_rust_lens::in_current_request(async {
+        let child = tokio::spawn(laravel_rs_toolbar::in_current_request(async {
             tracing::info!(target: "app::worker", "spawned task log");
         }));
         child.await.unwrap();
@@ -111,7 +111,7 @@ fn register_routes(route: &mut laravel::routing::Router) {
     });
 }
 
-fn build_app(extra_env: &[(&str, &str)], provider: LensServiceProvider) -> Application {
+fn build_app(extra_env: &[(&str, &str)], provider: ToolbarServiceProvider) -> Application {
     let mut env_vars = vec![("LOG_LEVEL", "info")];
     env_vars.extend_from_slice(extra_env);
     common::app_with(&env_vars, provider, |routing, _| {
@@ -175,7 +175,7 @@ fn assert_full_request_messages(detail: &Value) {
 async fn assert_default_info_telemetry_and_redaction(app: &Application) {
     let res = app.get("/telemetry").await;
     res.assert_ok();
-    let detail = fetch_detail(app, res.header("x-lens-id").unwrap()).await;
+    let detail = fetch_detail(app, res.header("x-toolbar-id").unwrap()).await;
 
     let cache = find_collector(&detail, "cache");
     assert_eq!(cache["badge"]["count"], 1);
@@ -243,7 +243,7 @@ async fn assert_default_info_telemetry_and_redaction(app: &Application) {
 async fn assert_unhandled_error_captured(app: &Application) {
     let fail_res = app.get("/fail").await;
     fail_res.assert_status(laravel::http::StatusCode::INTERNAL_SERVER_ERROR);
-    let fail_detail = fetch_detail(app, fail_res.header("x-lens-id").unwrap()).await;
+    let fail_detail = fetch_detail(app, fail_res.header("x-toolbar-id").unwrap()).await;
     let fail_messages = find_collector(&fail_detail, "messages");
     assert_eq!(fail_messages["badge"]["tone"], "danger");
     let fail_items = fail_messages["data"]["items"].as_array().unwrap();
@@ -262,8 +262,8 @@ async fn assert_concurrent_and_store_isolation(app: &Application) {
     let (res_a, res_b) = tokio::join!(app.get("/isolated/alpha"), app.get("/isolated/beta"));
     res_a.assert_ok();
     res_b.assert_ok();
-    let detail_a = fetch_detail(app, res_a.header("x-lens-id").unwrap()).await;
-    let detail_b = fetch_detail(app, res_b.header("x-lens-id").unwrap()).await;
+    let detail_a = fetch_detail(app, res_a.header("x-toolbar-id").unwrap()).await;
+    let detail_b = fetch_detail(app, res_b.header("x-toolbar-id").unwrap()).await;
 
     let tags_a: Vec<&str> = find_collector(&detail_a, "messages")["data"]["items"]
         .as_array()
@@ -282,11 +282,14 @@ async fn assert_concurrent_and_store_isolation(app: &Application) {
     assert_eq!(tags_b, vec!["beta", "beta"]);
 
     // Store nonce isolation: a separate Application in the same process does not receive
-    // messages from `app`'s registered LensLogLayer.
-    let other_app = build_app(&[("LENS_ENABLED", "true")], LensServiceProvider::default());
+    // messages from `app`'s registered ToolbarLogLayer.
+    let other_app = build_app(
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::default(),
+    );
     let other_res = other_app.get("/isolated/gamma").await;
     other_res.assert_ok();
-    let other_detail = fetch_detail(&other_app, other_res.header("x-lens-id").unwrap()).await;
+    let other_detail = fetch_detail(&other_app, other_res.header("x-toolbar-id").unwrap()).await;
     let other_items = find_collector(&other_detail, "messages")["data"]["items"]
         .as_array()
         .unwrap();
@@ -295,11 +298,14 @@ async fn assert_concurrent_and_store_isolation(app: &Application) {
 
 /// Dedicated end-to-end test that installs `laravel-rust`'s real global logger via
 /// `Application::init_logging()`, verifying `Registrar::logging()` integration at default
-/// `LOG_LEVEL=info`, `LensTracingFilter` framework telemetry admission, `LogBridge`,
+/// `LOG_LEVEL=info`, `ToolbarTracingFilter` framework telemetry admission, `LogBridge`,
 /// `laravel::context`, `laravel::report`, field redaction, and request isolation.
 #[laravel::test]
 async fn intercepts_laravel_rust_logging_pipeline_end_to_end() {
-    let app = build_app(&[("LENS_ENABLED", "true")], LensServiceProvider::default());
+    let app = build_app(
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::default(),
+    );
 
     let _log_guard = app.init_logging().expect("install laravel-rust logger");
 
@@ -308,7 +314,7 @@ async fn intercepts_laravel_rust_logging_pipeline_end_to_end() {
 
     let res = app.get("/full").await;
     res.assert_ok();
-    let detail = fetch_detail(&app, res.header("x-lens-id").unwrap()).await;
+    let detail = fetch_detail(&app, res.header("x-toolbar-id").unwrap()).await;
     assert_full_request_messages(&detail);
 
     assert_default_info_telemetry_and_redaction(&app).await;

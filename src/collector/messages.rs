@@ -41,7 +41,7 @@ impl MessagesCollector {
     /// Disables automatic registration of Messages capture on `laravel-rust`'s
     /// `Registrar::logging()` pipeline.
     ///
-    /// Useful when attaching [`crate::LensStore::log_layer`] to a custom `tracing_subscriber`
+    /// Useful when attaching [`crate::ToolbarStore::log_layer`] to a custom `tracing_subscriber`
     /// manually.
     #[must_use]
     pub const fn without_tracing(mut self) -> Self {
@@ -49,8 +49,8 @@ impl MessagesCollector {
         self
     }
 
-    /// Overrides the `tracing` level or filter directive used by Lens (e.g. `"debug"` or
-    /// `"info,app=debug"`). Takes precedence over `LENS_LOG_LEVEL` and the application's
+    /// Overrides the `tracing` level or filter directive used by Toolbar (e.g. `"debug"` or
+    /// `"info,app=debug"`). Takes precedence over `TOOLBAR_LOG_LEVEL` and the application's
     /// `LOG_LEVEL` / `RUST_LOG`.
     #[must_use]
     pub fn with_log_filter(mut self, filter: impl Into<String>) -> Self {
@@ -82,7 +82,7 @@ impl MessagesCollector {
     /// telemetry targets (`laravel::cache`, `laravel::http::client`, `laravel::mail`,
     /// `laravel::sms`, `laravel::view`), and default ignored span targets.
     ///
-    /// Events and spans from `laravel_rust_lens` itself are always ignored.
+    /// Events and spans from `laravel_rs_toolbar` itself are always ignored.
     #[must_use]
     pub const fn without_default_ignored_targets(mut self) -> Self {
         self.include_default_ignored = false;
@@ -90,7 +90,7 @@ impl MessagesCollector {
     }
 
     /// Overrides whether automatic `tracing` spans are captured into the Timeline tab
-    /// (takes precedence over `LENS_CAPTURE_SPANS`).
+    /// (takes precedence over `TOOLBAR_CAPTURE_SPANS`).
     #[must_use]
     pub const fn with_capture_spans(mut self, enabled: bool) -> Self {
         self.capture_spans = Some(enabled);

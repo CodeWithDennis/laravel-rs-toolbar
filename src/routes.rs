@@ -15,7 +15,7 @@ use serde_json::json;
 use crate::collector::ExplainError;
 #[cfg(feature = "database")]
 use crate::redact::scrub_secret_text;
-use crate::store::{LensMeta, LensStore, RequestSummaryItem, RouteEntry, request_authority};
+use crate::store::{RequestSummaryItem, RouteEntry, ToolbarMeta, ToolbarStore, request_authority};
 
 #[cfg(feature = "database")]
 const MAX_EXPLAIN_BODY_BYTES: usize = 4 * 1024;
@@ -23,7 +23,7 @@ const MAX_EXPLAIN_BODY_BYTES: usize = 4 * 1024;
 #[derive(Serialize)]
 struct SummariesPayload {
     requests: Vec<RequestSummaryItem>,
-    meta: LensMeta,
+    meta: ToolbarMeta,
 }
 
 #[derive(Serialize)]
@@ -140,16 +140,16 @@ fn is_cross_site_fetch(request: &Request) -> bool {
     cross_fetch_site || !is_same_origin_header(request)
 }
 
-fn is_authorized_read(store: &LensStore, request: &Request) -> bool {
+fn is_authorized_read(store: &ToolbarStore, request: &Request) -> bool {
     store.is_authorized(request) && !is_cross_site_fetch(request)
 }
 
-fn is_authorized_mutation(store: &LensStore, request: &Request) -> bool {
+fn is_authorized_mutation(store: &ToolbarStore, request: &Request) -> bool {
     if !store.is_authorized(request) {
         return false;
     }
 
-    let has_marker = request.header("x-lens").is_some();
+    let has_marker = request.header("x-toolbar").is_some();
     let cross_site = request
         .header("sec-fetch-site")
         .is_some_and(|site| !site.eq_ignore_ascii_case("same-origin"));
@@ -176,7 +176,7 @@ async fn read_bounded_body(
     Ok(buf)
 }
 
-pub(crate) async fn index(store: Inject<LensStore>, request: Request) -> Response {
+pub(crate) async fn index(store: Inject<ToolbarStore>, request: Request) -> Response {
     if !is_authorized_read(&store, &request) {
         return forbidden();
     }
@@ -201,7 +201,7 @@ pub(crate) async fn index(store: Inject<LensStore>, request: Request) -> Respons
 
 pub(crate) async fn show(
     Path(id): Path<String>,
-    store: Inject<LensStore>,
+    store: Inject<ToolbarStore>,
     request: Request,
 ) -> Response {
     if !is_authorized_read(&store, &request) {
@@ -214,7 +214,7 @@ pub(crate) async fn show(
     }
 }
 
-pub(crate) async fn routes_list(store: Inject<LensStore>, request: Request) -> Response {
+pub(crate) async fn routes_list(store: Inject<ToolbarStore>, request: Request) -> Response {
     if !is_authorized_read(&store, &request) {
         return forbidden();
     }
@@ -226,7 +226,7 @@ pub(crate) async fn routes_list(store: Inject<LensStore>, request: Request) -> R
     no_store(Json(payload).into_response())
 }
 
-pub(crate) async fn clear(store: Inject<LensStore>, request: Request) -> Response {
+pub(crate) async fn clear(store: Inject<ToolbarStore>, request: Request) -> Response {
     if !is_authorized_mutation(&store, &request) {
         return forbidden();
     }
@@ -236,7 +236,7 @@ pub(crate) async fn clear(store: Inject<LensStore>, request: Request) -> Respons
 }
 
 #[cfg(feature = "database")]
-pub(crate) async fn explain(store: Inject<LensStore>, request: Request) -> Response {
+pub(crate) async fn explain(store: Inject<ToolbarStore>, request: Request) -> Response {
     if !is_authorized_mutation(&store, &request) {
         return forbidden();
     }
@@ -244,7 +244,7 @@ pub(crate) async fn explain(store: Inject<LensStore>, request: Request) -> Respo
     if !store.explain_enabled() {
         return json_error(
             StatusCode::FORBIDDEN,
-            "EXPLAIN is disabled (LENS_EXPLAIN_ENABLED=false)",
+            "EXPLAIN is disabled (TOOLBAR_EXPLAIN_ENABLED=false)",
         );
     }
 
@@ -272,7 +272,7 @@ pub(crate) async fn explain(store: Inject<LensStore>, request: Request) -> Respo
     };
 
     let Some(query) = store.get_query(&payload.request_id, payload.query_index) else {
-        return json_error(StatusCode::NOT_FOUND, "Query not found in Lens history");
+        return json_error(StatusCode::NOT_FOUND, "Query not found in Toolbar history");
     };
 
     let Ok(db) = laravel::resolve::<DatabaseManager>().await else {
@@ -288,7 +288,7 @@ pub(crate) async fn explain(store: Inject<LensStore>, request: Request) -> Respo
             ExplainError::Rejected(msg) => json_error(StatusCode::BAD_REQUEST, &msg),
             ExplainError::Execution(msg) => {
                 let safe_msg = scrub_secret_text(&msg);
-                tracing::debug!(error = %safe_msg, "Lens EXPLAIN query failed");
+                tracing::debug!(error = %safe_msg, "Toolbar EXPLAIN query failed");
                 json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &format!("EXPLAIN failed: {safe_msg}"),
@@ -363,7 +363,7 @@ mod tests {
         // HTTP/2 `:authority` fallback when no Host header is present.
         let h2_req = Request::from_http(
             laravel::axum::http::Request::builder()
-                .uri("https://localhost:8443/_lens/requests")
+                .uri("https://localhost:8443/_toolbar/requests")
                 .header(header::ORIGIN, "https://localhost:8443")
                 .body(laravel::axum::body::Body::empty())
                 .unwrap(),

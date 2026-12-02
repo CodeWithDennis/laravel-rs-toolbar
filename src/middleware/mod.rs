@@ -22,7 +22,7 @@ use crate::redact::{
     redact_url, sanitize_headers, scrub_secret_text,
 };
 use crate::store::{
-    LensStore, RedirectInfo, RequestSummary, active_scope, cap_string, request_authority,
+    RedirectInfo, RequestSummary, ToolbarStore, active_scope, cap_string, request_authority,
     run_in_scope,
 };
 
@@ -31,7 +31,7 @@ pub(crate) use self::html::{
     format_redacted_json_preview, inject_scripts, is_json_content_type,
 };
 
-const LENS_HEADER: HeaderName = HeaderName::from_static("x-lens-id");
+const TOOLBAR_HEADER: HeaderName = HeaderName::from_static("x-toolbar-id");
 const DIGEST_HEADER: HeaderName = HeaderName::from_static("digest");
 const CONTENT_MD5_HEADER: HeaderName = HeaderName::from_static("content-md5");
 
@@ -131,8 +131,8 @@ struct ResponseCapture {
 }
 
 #[derive(Clone)]
-pub(crate) struct LensMiddleware {
-    store: Arc<LensStore>,
+pub(crate) struct ToolbarMiddleware {
+    store: Arc<ToolbarStore>,
     max_inspect_bytes: usize,
     route_prefix: Arc<str>,
     skip_paths: Arc<[String]>,
@@ -140,9 +140,9 @@ pub(crate) struct LensMiddleware {
     extra_scripts: Arc<[String]>,
 }
 
-impl LensMiddleware {
+impl ToolbarMiddleware {
     pub(crate) fn new(
-        store: Arc<LensStore>,
+        store: Arc<ToolbarStore>,
         max_inspect_bytes: usize,
         route_prefix: String,
         skip_paths: Vec<String>,
@@ -160,7 +160,7 @@ impl LensMiddleware {
     }
 }
 
-impl Middleware for LensMiddleware {
+impl Middleware for ToolbarMiddleware {
     async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
         if active_scope(Some(self.store.nonce())).is_some() {
             return Ok(next.run(request).await);
@@ -249,7 +249,7 @@ impl Middleware for LensMiddleware {
 fn capture_request(
     request: &Request,
     raw_path: &str,
-    store: &LensStore,
+    store: &ToolbarStore,
     redacted_headers: &[String],
 ) -> RequestCapture {
     let method = request.method().as_str().to_owned();
@@ -368,7 +368,7 @@ fn attach_input_observer(
 }
 
 fn capture_redirect(
-    store: &LensStore,
+    store: &ToolbarStore,
     id: &str,
     req: &RequestCapture,
     status: u16,
@@ -498,11 +498,11 @@ async fn instrument_response(
 ) -> InstrumentedResponse {
     let mut http_response = response.into_http();
     let status = http_response.status().as_u16();
-    // Snapshot headers BEFORE Lens mutates them (injecting X-Lens-Id or stripping ETag/Content-Length).
+    // Snapshot headers BEFORE Toolbar mutates them (injecting X-Toolbar-Id or stripping ETag/Content-Length).
     let response_headers = sanitize_headers(http_response.headers(), redacted_headers);
 
     if let Ok(value) = HeaderValue::from_str(id) {
-        http_response.headers_mut().insert(LENS_HEADER, value);
+        http_response.headers_mut().insert(TOOLBAR_HEADER, value);
     }
 
     let raw_content_type = header_str(http_response.headers(), &header::CONTENT_TYPE).trim();
@@ -787,7 +787,7 @@ fn extract_route(request: &Request) -> RouteMeta {
     )
 }
 
-fn lookup_route_middleware(store: &LensStore, method: &str, meta: &RouteMeta) -> Vec<String> {
+fn lookup_route_middleware(store: &ToolbarStore, method: &str, meta: &RouteMeta) -> Vec<String> {
     let (Some(uri), Some(handler)) = (meta.uri.as_deref(), meta.handler.as_deref()) else {
         return Vec::new();
     };
@@ -818,7 +818,7 @@ pub(crate) fn matches_path_prefix(path: &str, prefix: &str) -> bool {
 
 pub(crate) fn should_skip(path: &str, route_prefix: &str, extra_skip: &[String]) -> bool {
     matches_path_prefix(path, route_prefix)
-        || matches_path_prefix(path, "/vendor/lens")
+        || matches_path_prefix(path, "/vendor/toolbar")
         || matches_path_prefix(path, "/build")
         || path == "/favicon.ico"
         || extra_skip

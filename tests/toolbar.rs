@@ -29,12 +29,12 @@ use tracing_subscriber::Registry;
 use tracing_subscriber::layer::SubscriberExt;
 
 #[cfg(feature = "database")]
-use laravel_rust_lens::QueriesCollector;
-use laravel_rust_lens::{
+use laravel_rs_toolbar::QueriesCollector;
+use laravel_rs_toolbar::{
     AuthCollector, Badge, BadgeTone, BootContext, CacheCollector, CapturedBinding, CapturedQuery,
-    CollectContext, Collector, HttpClientCollector, LensConfig, LensLogLayer, LensMessage,
-    LensServiceProvider, LensStore, MailCollector, MessageLevel, MessagesCollector,
-    RegisterContext, RequestScope, RouteCollector, TimelineSpan, ViewsCollector,
+    CollectContext, Collector, HttpClientCollector, MailCollector, MessageLevel, MessagesCollector,
+    RegisterContext, RequestScope, RouteCollector, TimelineSpan, ToolbarConfig, ToolbarLogLayer,
+    ToolbarMessage, ToolbarServiceProvider, ToolbarStore, ViewsCollector,
 };
 
 #[derive(Debug, Serialize)]
@@ -49,7 +49,7 @@ struct ProbeState {
     booted: AtomicBool,
     saw_request: AtomicBool,
     saw_response: AtomicBool,
-    store: Mutex<Option<Arc<LensStore>>>,
+    store: Mutex<Option<Arc<ToolbarStore>>>,
 }
 
 #[derive(Debug)]
@@ -167,7 +167,7 @@ fn register_web_routes(route: &mut Router) {
 
 fn register_core_routes(route: &mut Router) {
     route.get("/page", || async {
-        laravel_rust_lens::measure("load_number", async {
+        laravel_rs_toolbar::measure("load_number", async {
             #[cfg(feature = "database")]
             {
                 let _ = db::query!("SELECT 1 AS n").select().await.unwrap();
@@ -178,8 +178,8 @@ fn register_core_routes(route: &mut Router) {
         .await;
         tracing::info!("hello info");
         tracing::warn!("hello warn");
-        laravel_rust_lens::record("custom_raw", json!({ "k": "v" }));
-        laravel_rust_lens::record_typed(ProbeHit {
+        laravel_rs_toolbar::record("custom_raw", json!({ "k": "v" }));
+        laravel_rs_toolbar::record_typed(ProbeHit {
             key: "users".to_owned(),
             hit: true,
         });
@@ -384,17 +384,17 @@ fn register_extended_routes(route: &mut Router) {
     #[cfg(feature = "database")]
     route.get("/sql-explain", || async {
         db::query!(
-            "CREATE TABLE IF NOT EXISTS lens_items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
+            "CREATE TABLE IF NOT EXISTS toolbar_items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
         )
         .statement()
         .await
         .unwrap();
         let name = "widget";
-        db::query!("INSERT INTO lens_items (name) VALUES ({name})")
+        db::query!("INSERT INTO toolbar_items (name) VALUES ({name})")
             .insert()
             .await
             .unwrap();
-        let _ = db::query!("SELECT id, name FROM lens_items WHERE name = {name}")
+        let _ = db::query!("SELECT id, name FROM toolbar_items WHERE name = {name}")
             .select()
             .await
             .unwrap();
@@ -482,8 +482,11 @@ fn register_telemetry_and_redirect_routes(route: &mut Router) {
     });
 }
 
-async fn with_lens_logging<F: std::future::IntoFuture>(app: &Application, future: F) -> F::Output {
-    let store = app.resolve::<LensStore>().await;
+async fn with_toolbar_logging<F: std::future::IntoFuture>(
+    app: &Application,
+    future: F,
+) -> F::Output {
+    let store = app.resolve::<ToolbarStore>().await;
     let subscriber = Registry::default().with(store.log_layer());
     future.into_future().with_subscriber(subscriber).await
 }
@@ -544,7 +547,7 @@ fn assert_page_timeline_events(timeline: &Value) {
     assert_eq!(tl_msgs[1]["label"], "hello warn");
 }
 
-fn app_with(extra_env: &[(&str, &str)], provider: LensServiceProvider) -> Application {
+fn app_with(extra_env: &[(&str, &str)], provider: ToolbarServiceProvider) -> Application {
     common::app_with(extra_env, provider, |routing, _| {
         routing.web(register_web_routes).api(|route| {
             route.get("/ping", || async { "pong" });
@@ -558,13 +561,15 @@ async fn disabled_by_default_outside_local_or_without_debug() {
         [("APP_ENV", "production"), ("APP_DEBUG", "true")],
         [("APP_ENV", "local"), ("APP_DEBUG", "false")],
     ] {
-        let app = app_with(&env_pair, LensServiceProvider::default());
+        let app = app_with(&env_pair, ToolbarServiceProvider::default());
         let page = app.get("/page").await;
         page.assert_ok();
-        assert!(page.header("x-lens-id").is_none());
-        assert!(!page.text().contains("data-laravel-rust-lens"));
-        app.get("/_lens/requests").await.assert_not_found();
-        app.get("/vendor/lens/lens.js").await.assert_not_found();
+        assert!(page.header("x-toolbar-id").is_none());
+        assert!(!page.text().contains("data-laravel-rs-toolbar"));
+        app.get("/_toolbar/requests").await.assert_not_found();
+        app.get("/vendor/toolbar/toolbar.js")
+            .await
+            .assert_not_found();
     }
 }
 
@@ -573,18 +578,18 @@ async fn custom_collector_lifecycle_typed_entries_and_detail_endpoints() {
     let (collector, probe) = ProbeCollector::new();
 
     let app = app_with(
-        &[("LENS_ENABLED", "true")],
-        LensServiceProvider::new()
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::new()
             .with_collector(collector)
             .with_redacted_headers(["x-internal-secret"])
             .without_collector(RouteCollector::ID),
     );
 
-    let asset = app.get("/vendor/lens/lens.js").await;
+    let asset = app.get("/vendor/toolbar/toolbar.js").await;
     asset.assert_ok();
-    assert!(asset.text().contains("LaravelRustLens"));
+    assert!(asset.text().contains("LaravelRsToolbar"));
 
-    let page = with_lens_logging(
+    let page = with_toolbar_logging(
         &app,
         app.get("/page?token=supersecret&page=2")
             .header("authorization", "Bearer secret-token")
@@ -595,11 +600,11 @@ async fn custom_collector_lifecycle_typed_entries_and_detail_endpoints() {
     page.assert_ok();
 
     let id = page
-        .header("x-lens-id")
-        .expect("x-lens-id header")
+        .header("x-toolbar-id")
+        .expect("x-toolbar-id header")
         .to_owned();
     let html = page.text();
-    assert!(html.contains("data-laravel-rust-lens"));
+    assert!(html.contains("data-laravel-rs-toolbar"));
     assert!(html.contains(r#"nonce="testnonce""#));
     assert!(html.contains("/vendor/custom/probe.js"));
     assert!(html.ends_with("</BODY></html>"));
@@ -615,7 +620,7 @@ async fn custom_collector_lifecycle_typed_entries_and_detail_endpoints() {
     assert!(probe.saw_request.load(Ordering::SeqCst));
     assert!(probe.saw_response.load(Ordering::SeqCst));
 
-    let list_res = app.get("/_lens/requests").await;
+    let list_res = app.get("/_toolbar/requests").await;
     list_res.assert_ok();
     assert_eq!(list_res.header("cache-control"), Some("no-store"));
     let list_payload: Value = list_res.json();
@@ -672,24 +677,28 @@ fn assert_page_detail(detail: &Value) {
 async fn captures_route_metadata_danger_badge_api_and_after_cursor() {
     let app = app_with(
         &[
-            ("LENS_ENABLED", "true"),
-            ("LENS_COLLECT_API", "true"),
-            ("LENS_ROUTE_PREFIX", "/_custom_lens"),
+            ("TOOLBAR_ENABLED", "true"),
+            ("TOOLBAR_COLLECT_API", "true"),
+            ("TOOLBAR_ROUTE_PREFIX", "/_custom_toolbar"),
         ],
-        LensServiceProvider::default(),
+        ToolbarServiceProvider::default(),
     );
 
-    let user_res = with_lens_logging(&app, app.get("/users/42")).await;
+    let user_res = with_toolbar_logging(&app, app.get("/users/42")).await;
     user_res.assert_ok();
-    assert!(user_res.text().contains(r#"data-endpoint="/_custom_lens""#));
-    let user_id = user_res.header("x-lens-id").unwrap().to_owned();
+    assert!(
+        user_res
+            .text()
+            .contains(r#"data-endpoint="/_custom_toolbar""#)
+    );
+    let user_id = user_res.header("x-toolbar-id").unwrap().to_owned();
 
     let api_res = app.get("/api/ping").await;
     api_res.assert_ok();
-    let api_id = api_res.header("x-lens-id").unwrap().to_owned();
+    let api_id = api_res.header("x-toolbar-id").unwrap().to_owned();
 
     let detail: Value = app
-        .get(format!("/_custom_lens/requests/{user_id}"))
+        .get(format!("/_custom_toolbar/requests/{user_id}"))
         .await
         .json();
     let route = find_collector(&detail, "route");
@@ -706,7 +715,7 @@ async fn captures_route_metadata_danger_badge_api_and_after_cursor() {
     assert_eq!(messages["badge"]["tone"], "danger");
 
     let incremental: Value = app
-        .get(format!("/_custom_lens/requests?after={user_id}"))
+        .get(format!("/_custom_toolbar/requests?after={user_id}"))
         .await
         .json();
     let ids: Vec<&str> = incremental["requests"]
@@ -720,54 +729,57 @@ async fn captures_route_metadata_danger_badge_api_and_after_cursor() {
 
 #[laravel::test]
 async fn protects_endpoints_against_dns_rebinding_csrf_and_supports_custom_authorizer() {
-    let app = app_with(&[("LENS_ENABLED", "true")], LensServiceProvider::default());
+    let app = app_with(
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::default(),
+    );
 
     app.get("/page").await.assert_ok();
 
-    app.get("/_lens/requests")
+    app.get("/_toolbar/requests")
         .header("host", "evil.example:8000")
         .await
         .assert_status(StatusCode::FORBIDDEN);
 
-    app.get("/_lens/requests")
+    app.get("/_toolbar/requests")
         .header("sec-fetch-site", "cross-site")
         .await
         .assert_status(StatusCode::FORBIDDEN);
 
     let unauthorized_html = app.get("/second").header("host", "evil.example:8000").await;
     unauthorized_html.assert_ok();
-    assert!(!unauthorized_html.text().contains("data-laravel-rust-lens"));
+    assert!(!unauthorized_html.text().contains("data-laravel-rs-toolbar"));
 
-    app.delete("/_lens/requests")
+    app.delete("/_toolbar/requests")
         .await
         .assert_status(StatusCode::FORBIDDEN);
 
-    app.delete("/_lens/requests")
-        .header("x-lens", "1")
+    app.delete("/_toolbar/requests")
+        .header("x-toolbar", "1")
         .header("sec-fetch-site", "cross-site")
         .await
         .assert_status(StatusCode::FORBIDDEN);
 
-    app.delete("/_lens/requests")
-        .header("x-lens", "1")
+    app.delete("/_toolbar/requests")
+        .header("x-toolbar", "1")
         .header("sec-fetch-site", "same-origin")
         .await
         .assert_no_content();
 
-    let after: Value = app.get("/_lens/requests").await.json();
+    let after: Value = app.get("/_toolbar/requests").await.json();
     assert_eq!(after["requests"].as_array().unwrap().len(), 0);
 
     let gated_app = app_with(
-        &[("LENS_ENABLED", "true")],
-        LensServiceProvider::new().authorize(|req| req.header("x-allow-lens") == Some("yes")),
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::new().authorize(|req| req.header("x-allow-toolbar") == Some("yes")),
     );
     gated_app
-        .get("/_lens/requests")
+        .get("/_toolbar/requests")
         .await
         .assert_status(StatusCode::FORBIDDEN);
     gated_app
-        .get("/_lens/requests")
-        .header("x-allow-lens", "yes")
+        .get("/_toolbar/requests")
+        .header("x-allow-toolbar", "yes")
         .await
         .assert_ok();
 }
@@ -775,8 +787,11 @@ async fn protects_endpoints_against_dns_rebinding_csrf_and_supports_custom_autho
 #[laravel::test]
 async fn injection_guards_handle_head_redirects_204_iframes_boosted_fragments_and_streams() {
     let app = app_with(
-        &[("LENS_ENABLED", "true"), ("LENS_MAX_INSPECT_BYTES", "64")],
-        LensServiceProvider::default(),
+        &[
+            ("TOOLBAR_ENABLED", "true"),
+            ("TOOLBAR_MAX_INSPECT_BYTES", "64"),
+        ],
+        ToolbarServiceProvider::default(),
     );
 
     let head = app.request(Method::HEAD, "/second").await;
@@ -793,7 +808,7 @@ async fn injection_guards_handle_head_redirects_204_iframes_boosted_fragments_an
 
     let iframe = app.get("/second").header("sec-fetch-dest", "iframe").await;
     iframe.assert_ok();
-    assert!(!iframe.text().contains("data-laravel-rust-lens"));
+    assert!(!iframe.text().contains("data-laravel-rs-toolbar"));
 
     let boosted = app
         .get("/second")
@@ -801,7 +816,7 @@ async fn injection_guards_handle_head_redirects_204_iframes_boosted_fragments_an
         .header("hx-boosted", "true")
         .await;
     boosted.assert_ok();
-    assert!(boosted.text().contains("data-laravel-rust-lens"));
+    assert!(boosted.text().contains("data-laravel-rs-toolbar"));
 
     let frag = app.get("/fragment").header("hx-request", "true").await;
     frag.assert_ok();
@@ -814,7 +829,7 @@ async fn injection_guards_handle_head_redirects_204_iframes_boosted_fragments_an
     let inertia = app.get("/inertia-xhr").header("x-inertia", "true").await;
     inertia.assert_ok();
     assert_eq!(inertia.text(), r#"{"component":"Users/Index","props":{}}"#);
-    let inertia_id = inertia.header("x-lens-id").unwrap().to_owned();
+    let inertia_id = inertia.header("x-toolbar-id").unwrap().to_owned();
     let detail = fetch_detail(&app, &inertia_id).await;
     assert_eq!(detail["inertia_component"], "Users/Index");
     assert_eq!(detail["is_inertia"], true);
@@ -836,15 +851,15 @@ async fn injection_guards_handle_head_redirects_204_iframes_boosted_fragments_an
 #[laravel::test]
 async fn isolates_collector_panics_replaces_collectors_and_supports_empty_provider() {
     let app = app_with(
-        &[("LENS_ENABLED", "true")],
-        LensServiceProvider::new()
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::new()
             .with_collector(ReplacementRouteCollector)
             .with_collector(PanickingCollector),
     );
 
     let res = app.get("/second").await;
     res.assert_ok();
-    let id = res.header("x-lens-id").unwrap().to_owned();
+    let id = res.header("x-toolbar-id").unwrap().to_owned();
     let detail = fetch_detail(&app, &id).await;
 
     let route = find_collector(&detail, "route");
@@ -860,27 +875,33 @@ async fn isolates_collector_panics_replaces_collectors_and_supports_empty_provid
             .contains("boom in collect")
     );
 
-    let empty_app = app_with(&[("LENS_ENABLED", "true")], LensServiceProvider::empty());
+    let empty_app = app_with(
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::empty(),
+    );
     let empty_res = empty_app.get("/second").await;
     empty_res.assert_ok();
-    let empty_id = empty_res.header("x-lens-id").unwrap().to_owned();
+    let empty_id = empty_res.header("x-toolbar-id").unwrap().to_owned();
     let empty_detail = fetch_detail(&empty_app, &empty_id).await;
     assert_eq!(empty_detail["collectors"].as_array().unwrap().len(), 0);
 }
 
 #[laravel::test]
 async fn concurrent_requests_stay_strictly_isolated() {
-    let app = app_with(&[("LENS_ENABLED", "true")], LensServiceProvider::default());
+    let app = app_with(
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::default(),
+    );
 
-    let (res_a, res_b) = with_lens_logging(&app, async {
+    let (res_a, res_b) = with_toolbar_logging(&app, async {
         tokio::join!(app.get("/isolated/alpha"), app.get("/isolated/beta"))
     })
     .await;
     res_a.assert_ok();
     res_b.assert_ok();
 
-    let id_a = res_a.header("x-lens-id").unwrap().to_owned();
-    let id_b = res_b.header("x-lens-id").unwrap().to_owned();
+    let id_a = res_a.header("x-toolbar-id").unwrap().to_owned();
+    let id_b = res_b.header("x-toolbar-id").unwrap().to_owned();
 
     let detail_a = fetch_detail(&app, &id_a).await;
     let detail_b = fetch_detail(&app, &id_b).await;
@@ -909,18 +930,18 @@ async fn enforces_eviction_truncation_per_category_skip_segments_and_cancellatio
 
     let app = app_with(
         &[
-            ("LENS_ENABLED", "true"),
-            ("LENS_MAX_REQUESTS", "1"),
-            ("LENS_MAX_ENTRIES_PER_REQUEST", "2"),
-            ("LENS_COLLECT_API", "false"),
-            ("LENS_SKIP_PATHS", "metrics"),
+            ("TOOLBAR_ENABLED", "true"),
+            ("TOOLBAR_MAX_REQUESTS", "1"),
+            ("TOOLBAR_MAX_ENTRIES_PER_REQUEST", "2"),
+            ("TOOLBAR_COLLECT_API", "false"),
+            ("TOOLBAR_SKIP_PATHS", "metrics"),
         ],
-        LensServiceProvider::new().with_collector(collector),
+        ToolbarServiceProvider::new().with_collector(collector),
     );
 
-    let many = with_lens_logging(&app, app.get("/many-messages")).await;
+    let many = with_toolbar_logging(&app, app.get("/many-messages")).await;
     many.assert_ok();
-    let many_id = many.header("x-lens-id").unwrap().to_owned();
+    let many_id = many.header("x-toolbar-id").unwrap().to_owned();
     let many_detail = fetch_detail(&app, &many_id).await;
     let messages = find_collector(&many_detail, "messages");
     assert_eq!(messages["data"]["items"].as_array().unwrap().len(), 2);
@@ -941,13 +962,13 @@ async fn enforces_eviction_truncation_per_category_skip_segments_and_cancellatio
     app.get("/api/ping").await.assert_ok();
     app.get("/metrics").await.assert_ok();
 
-    let payload: Value = app.get("/_lens/requests").await.json();
+    let payload: Value = app.get("/_toolbar/requests").await.json();
     let requests = payload["requests"].as_array().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["path"], "/second");
 
     app.get("/metrics-extra").await.assert_ok();
-    let after_extra: Value = app.get("/_lens/requests").await.json();
+    let after_extra: Value = app.get("/_toolbar/requests").await.json();
     assert_eq!(after_extra["requests"][0]["path"], "/metrics-extra");
 
     let cancelled = tokio::time::timeout(Duration::from_millis(30), app.get("/slow")).await;
@@ -970,14 +991,14 @@ fn custom_collector_and_fixtures_can_be_unit_tested_without_http_app() {
 
     let mut snapshot = scope.into_snapshot();
     snapshot.messages.push(
-        LensMessage::new(
+        ToolbarMessage::new(
             MessageLevel::Info,
             "fixture",
             1_700_000_000,
             Duration::from_millis(5),
         )
         .with_target("app::fixture")
-        .with_location("tests/lens.rs:1")
+        .with_location("tests/toolbar.rs:1")
         .with_fields([("id".to_owned(), "42".to_owned())].into_iter().collect())
         .with_context(
             [("tenant".to_owned(), "acme".to_owned())]
@@ -1016,12 +1037,12 @@ async fn propagates_scope_into_spawned_tasks_and_allows_reentrant_record() {
     }
 
     let scope = RequestScope::new_for_test();
-    let subscriber = Registry::default().with(LensLogLayer::new());
+    let subscriber = Registry::default().with(ToolbarLogLayer::new());
     scope
         .run(async {
-            laravel_rust_lens::record("reentrant", ReentrantPayload);
+            laravel_rs_toolbar::record("reentrant", ReentrantPayload);
             let child = tokio::spawn(
-                laravel_rust_lens::in_current_request(async {
+                laravel_rs_toolbar::in_current_request(async {
                     tracing::info!("from-spawned-task");
                 })
                 .with_current_subscriber(),
@@ -1046,10 +1067,13 @@ async fn propagates_scope_into_spawned_tasks_and_allows_reentrant_record() {
 
 #[laravel::test]
 async fn supports_custom_subscriber_layer_and_messages_collector_builders() {
-    // Exercise MessagesCollector builder API & LENS_CAPTURE_LOGS=false cleanly.
+    // Exercise MessagesCollector builder API & TOOLBAR_CAPTURE_LOGS=false cleanly.
     let app = app_with(
-        &[("LENS_ENABLED", "true"), ("LENS_CAPTURE_LOGS", "false")],
-        LensServiceProvider::new().with_collector(
+        &[
+            ("TOOLBAR_ENABLED", "true"),
+            ("TOOLBAR_CAPTURE_LOGS", "false"),
+        ],
+        ToolbarServiceProvider::new().with_collector(
             MessagesCollector::new()
                 .without_tracing()
                 .with_log_filter("debug")
@@ -1058,16 +1082,16 @@ async fn supports_custom_subscriber_layer_and_messages_collector_builders() {
         ),
     );
 
-    let res = with_lens_logging(&app, app.get("/page")).await;
+    let res = with_toolbar_logging(&app, app.get("/page")).await;
     res.assert_ok();
 
-    let id = res.header("x-lens-id").unwrap();
+    let id = res.header("x-toolbar-id").unwrap();
     let detail = fetch_detail(&app, id).await;
     assert_eq!(find_collector(&detail, "messages")["badge"]["count"], 2);
 
-    // Standalone LensLogLayer::new() captures into any active RequestScope
+    // Standalone ToolbarLogLayer::new() captures into any active RequestScope
     let scope = RequestScope::new_for_test();
-    let standalone = Registry::default().with(LensLogLayer::new());
+    let standalone = Registry::default().with(ToolbarLogLayer::new());
     scope
         .run(async {
             tracing::info!(target: "app::demo", count = 5, "standalone captured");
@@ -1096,7 +1120,7 @@ impl TempDir {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path =
-            std::env::temp_dir().join(format!("laravel-rust-lens-itest-{label}-{pid}-{seq}"));
+            std::env::temp_dir().join(format!("laravel-rs-toolbar-itest-{label}-{pid}-{seq}"));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create test temp directory");
         Self(path)
@@ -1115,11 +1139,14 @@ impl Drop for TempDir {
 
 #[laravel::test]
 async fn captures_reported_and_unhandled_exceptions_end_to_end() {
-    let app = app_with(&[("LENS_ENABLED", "true")], LensServiceProvider::default());
+    let app = app_with(
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::default(),
+    );
 
     let fail_res = app.get("/explode").await;
     fail_res.assert_status(StatusCode::INTERNAL_SERVER_ERROR);
-    let fail_id = fail_res.header("x-lens-id").unwrap().to_owned();
+    let fail_id = fail_res.header("x-toolbar-id").unwrap().to_owned();
     let fail_detail = fetch_detail(&app, &fail_id).await;
     let fail_exc = find_collector(&fail_detail, "exceptions");
     assert_eq!(fail_exc["badge"]["count"], 1);
@@ -1140,7 +1167,7 @@ async fn captures_reported_and_unhandled_exceptions_end_to_end() {
     assert!(
         fail_items[0]["location"]
             .as_str()
-            .is_some_and(|loc| loc.contains("tests/lens.rs:"))
+            .is_some_and(|loc| loc.contains("tests/toolbar.rs:"))
     );
     assert_eq!(
         fail_items[0]["chain"],
@@ -1163,7 +1190,7 @@ async fn captures_reported_and_unhandled_exceptions_end_to_end() {
 
     let reported_res = app.get("/reported-error").await;
     reported_res.assert_ok();
-    let reported_id = reported_res.header("x-lens-id").unwrap().to_owned();
+    let reported_id = reported_res.header("x-toolbar-id").unwrap().to_owned();
     let reported_detail = fetch_detail(&app, &reported_id).await;
     let reported_exc = find_collector(&reported_detail, "exceptions");
     assert_eq!(reported_exc["badge"]["count"], 1);
@@ -1177,7 +1204,7 @@ async fn captures_reported_and_unhandled_exceptions_end_to_end() {
     assert!(
         reported_exc["data"]["items"][0]["location"]
             .as_str()
-            .is_some_and(|loc| loc.contains("tests/lens.rs:"))
+            .is_some_and(|loc| loc.contains("tests/toolbar.rs:"))
     );
     let reported_tl_events = find_collector(&reported_detail, "timeline")["data"]["events"]
         .as_array()
@@ -1191,11 +1218,14 @@ async fn captures_reported_and_unhandled_exceptions_end_to_end() {
 
 #[laravel::test]
 async fn captures_redacted_inertia_payloads_from_html_and_xhr_responses() {
-    let app = app_with(&[("LENS_ENABLED", "true")], LensServiceProvider::default());
+    let app = app_with(
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::default(),
+    );
 
     let html_res = app.get("/inertia-html").await;
     html_res.assert_ok();
-    let html_id = html_res.header("x-lens-id").unwrap().to_owned();
+    let html_id = html_res.header("x-toolbar-id").unwrap().to_owned();
     let html_detail = fetch_detail(&app, &html_id).await;
     assert_eq!(html_detail["is_inertia"], false);
     assert_eq!(html_detail["inertia_component"], "Settings/Profile");
@@ -1227,7 +1257,7 @@ async fn captures_redacted_inertia_payloads_from_html_and_xhr_responses() {
         .header("x-inertia", "true")
         .await;
     xhr_res.assert_ok();
-    let xhr_id = xhr_res.header("x-lens-id").unwrap().to_owned();
+    let xhr_id = xhr_res.header("x-toolbar-id").unwrap().to_owned();
     let xhr_detail = fetch_detail(&app, &xhr_id).await;
     assert_eq!(xhr_detail["is_inertia"], true);
     assert_eq!(xhr_detail["inertia_component"], "Users/Edit");
@@ -1253,7 +1283,10 @@ async fn captures_redacted_inertia_payloads_from_html_and_xhr_responses() {
 
 #[laravel::test]
 async fn captures_redacted_input_query_params_response_preview_and_redirect_stacking() {
-    let app = app_with(&[("LENS_ENABLED", "true")], LensServiceProvider::default());
+    let app = app_with(
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::default(),
+    );
 
     let submit_res = app
         .post("/submit?page=2&api_key=secret")
@@ -1265,7 +1298,7 @@ async fn captures_redacted_input_query_params_response_preview_and_redirect_stac
         }))
         .await;
     submit_res.assert_ok();
-    let submit_id = submit_res.header("x-lens-id").unwrap().to_owned();
+    let submit_id = submit_res.header("x-toolbar-id").unwrap().to_owned();
     let submit_detail = fetch_detail(&app, &submit_id).await;
     let req_data = &find_collector(&submit_detail, "request")["data"];
 
@@ -1294,11 +1327,11 @@ async fn captures_redacted_input_query_params_response_preview_and_redirect_stac
         .header("sec-fetch-site", "same-origin")
         .await;
     login_res.assert_status(StatusCode::FOUND);
-    let login_id = login_res.header("x-lens-id").unwrap().to_owned();
+    let login_id = login_res.header("x-toolbar-id").unwrap().to_owned();
 
     let after_res = app.get("/after-login").await;
     after_res.assert_ok();
-    let after_id = after_res.header("x-lens-id").unwrap().to_owned();
+    let after_id = after_res.header("x-toolbar-id").unwrap().to_owned();
 
     let login_detail = fetch_detail(&app, &login_id).await;
     assert_eq!(login_detail["redirect_to"], "/after-login");
@@ -1317,7 +1350,7 @@ async fn captures_redacted_input_query_params_response_preview_and_redirect_stac
         "POST /login (302)"
     );
 
-    let list_payload: Value = app.get("/_lens/requests").await.json();
+    let list_payload: Value = app.get("/_toolbar/requests").await.json();
     let summaries = list_payload["requests"].as_array().unwrap();
     let after_summary = summaries.iter().find(|s| s["id"] == after_id).unwrap();
     assert_eq!(after_summary["redirect_from"], login_id);
@@ -1329,8 +1362,8 @@ async fn captures_redacted_input_query_params_response_preview_and_redirect_stac
 #[laravel::test]
 async fn captures_custom_auth_resolver_session_and_context_end_to_end() {
     let app = app_with(
-        &[("LENS_ENABLED", "true")],
-        LensServiceProvider::new().with_collector(AuthCollector::new().with_resolver(
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::new().with_collector(AuthCollector::new().with_resolver(
             |_parts| async {
                 Some(json!({
                     "id": 7,
@@ -1345,9 +1378,9 @@ async fn captures_custom_auth_resolver_session_and_context_end_to_end() {
 
     let res = app.get("/profile").await;
     res.assert_ok();
-    let id = res.header("x-lens-id").unwrap().to_owned();
+    let id = res.header("x-toolbar-id").unwrap().to_owned();
 
-    let list_payload: Value = app.get("/_lens/requests").await.json();
+    let list_payload: Value = app.get("/_toolbar/requests").await.json();
     let summary = list_payload["requests"]
         .as_array()
         .unwrap()
@@ -1390,19 +1423,19 @@ async fn captures_custom_auth_resolver_session_and_context_end_to_end() {
 async fn exposes_registered_routes_and_runtime_meta() {
     let app = app_with(
         &[
-            ("LENS_ENABLED", "true"),
-            ("LENS_SLOW_QUERY_MS", "25.5"),
-            ("LENS_EDITOR", "cursor"),
-            ("LENS_EXPLAIN_ENABLED", "true"),
+            ("TOOLBAR_ENABLED", "true"),
+            ("TOOLBAR_SLOW_QUERY_MS", "25.5"),
+            ("TOOLBAR_EDITOR", "cursor"),
+            ("TOOLBAR_EXPLAIN_ENABLED", "true"),
         ],
-        LensServiceProvider::default(),
+        ToolbarServiceProvider::default(),
     );
 
-    laravel_rust_lens::register_routes(&app).await;
+    laravel_rs_toolbar::register_routes(&app).await;
 
     let user_res = app.get("/users/42").await;
     user_res.assert_ok();
-    let user_id = user_res.header("x-lens-id").unwrap().to_owned();
+    let user_id = user_res.header("x-toolbar-id").unwrap().to_owned();
     let user_detail = fetch_detail(&app, &user_id).await;
     let matched_route = find_collector(&user_detail, "route");
     assert_ne!(
@@ -1413,7 +1446,7 @@ async fn exposes_registered_routes_and_runtime_meta() {
         0
     );
 
-    let routes_res = app.get("/_lens/routes").await;
+    let routes_res = app.get("/_toolbar/routes").await;
     routes_res.assert_ok();
     assert_eq!(routes_res.header("cache-control"), Some("no-store"));
     let routes_payload: Value = routes_res.json();
@@ -1443,7 +1476,7 @@ async fn exposes_registered_routes_and_runtime_meta() {
     );
     assert!(api_route["handler"].as_str().is_some_and(|h| !h.is_empty()));
 
-    let requests_payload: Value = app.get("/_lens/requests").await.json();
+    let requests_payload: Value = app.get("/_toolbar/requests").await.json();
     let meta = &requests_payload["meta"];
     let expected_cwd = std::env::current_dir()
         .ok()
@@ -1455,17 +1488,17 @@ async fn exposes_registered_routes_and_runtime_meta() {
     assert_eq!(meta["app_env"], "local");
     assert_eq!(meta["app_debug"], true);
     assert_eq!(meta["laravel_version"], laravel::VERSION);
-    assert_eq!(meta["lens_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(meta["toolbar_version"], env!("CARGO_PKG_VERSION"));
 
     let explicit_base_app = app_with(
         &[
-            ("LENS_ENABLED", "true"),
-            ("LENS_EDITOR", "cursor"),
-            ("LENS_EDITOR_BASE_PATH", "/workspace/custom-root"),
+            ("TOOLBAR_ENABLED", "true"),
+            ("TOOLBAR_EDITOR", "cursor"),
+            ("TOOLBAR_EDITOR_BASE_PATH", "/workspace/custom-root"),
         ],
-        LensServiceProvider::default(),
+        ToolbarServiceProvider::default(),
     );
-    let explicit_payload: Value = explicit_base_app.get("/_lens/requests").await.json();
+    let explicit_payload: Value = explicit_base_app.get("/_toolbar/requests").await.json();
     assert_eq!(explicit_payload["meta"]["editor"], "cursor");
     assert_eq!(
         explicit_payload["meta"]["editor_base_path"],
@@ -1481,44 +1514,44 @@ async fn persists_profiles_across_restarts_and_clears_disk_files() {
     let persisted_id = {
         let app1 = app_with(
             &[
-                ("LENS_ENABLED", "true"),
-                ("LENS_PERSIST_DIR", persist_dir.as_str()),
+                ("TOOLBAR_ENABLED", "true"),
+                ("TOOLBAR_PERSIST_DIR", persist_dir.as_str()),
             ],
-            LensServiceProvider::default(),
+            ToolbarServiceProvider::default(),
         );
         let res = app1.get("/users/77").await;
         res.assert_ok();
-        res.header("x-lens-id").unwrap().to_owned()
+        res.header("x-toolbar-id").unwrap().to_owned()
     };
 
     let app2 = app_with(
         &[
-            ("LENS_ENABLED", "true"),
-            ("LENS_PERSIST_DIR", persist_dir.as_str()),
+            ("TOOLBAR_ENABLED", "true"),
+            ("TOOLBAR_PERSIST_DIR", persist_dir.as_str()),
         ],
-        LensServiceProvider::default(),
+        ToolbarServiceProvider::default(),
     );
 
-    let list_payload: Value = app2.get("/_lens/requests").await.json();
+    let list_payload: Value = app2.get("/_toolbar/requests").await.json();
     let requests = list_payload["requests"].as_array().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["id"], persisted_id);
     assert_eq!(requests[0]["path"], "/users/77");
 
-    let detail_res = app2.get(format!("/_lens/requests/{persisted_id}")).await;
+    let detail_res = app2.get(format!("/_toolbar/requests/{persisted_id}")).await;
     detail_res.assert_ok();
     let detail: Value = detail_res.json();
     let route = find_collector(&detail, "route");
     assert_eq!(route["data"]["uri"], "/users/{id}");
     assert_eq!(route["data"]["params"], json!([["id", "77"]]));
 
-    app2.delete("/_lens/requests")
-        .header("x-lens", "1")
+    app2.delete("/_toolbar/requests")
+        .header("x-toolbar", "1")
         .header("sec-fetch-site", "same-origin")
         .await
         .assert_no_content();
 
-    let after_clear: Value = app2.get("/_lens/requests").await.json();
+    let after_clear: Value = app2.get("/_toolbar/requests").await.json();
     assert_eq!(after_clear["requests"].as_array().unwrap().len(), 0);
 
     let remaining_json: Vec<_> = std::fs::read_dir(tmp.path())
@@ -1536,21 +1569,21 @@ async fn persists_profiles_across_restarts_and_clears_disk_files() {
 
 #[cfg(feature = "database")]
 async fn assert_explain_guards(app: &Application, id: &str, select_idx: usize, write_idx: usize) {
-    app.post("/_lens/explain")
-        .header("x-lens", "1")
+    app.post("/_toolbar/explain")
+        .header("x-toolbar", "1")
         .header("sec-fetch-site", "same-origin")
         .json(json!({ "request_id": id, "query_index": write_idx }))
         .await
         .assert_status(StatusCode::BAD_REQUEST);
 
-    app.post("/_lens/explain")
+    app.post("/_toolbar/explain")
         .json(json!({ "request_id": id, "query_index": select_idx }))
         .await
         .assert_status(StatusCode::FORBIDDEN);
 
     let bad_json = app
-        .post("/_lens/explain")
-        .header("x-lens", "1")
+        .post("/_toolbar/explain")
+        .header("x-toolbar", "1")
         .header("sec-fetch-site", "same-origin")
         .body("{not-valid-json")
         .await;
@@ -1558,37 +1591,40 @@ async fn assert_explain_guards(app: &Application, id: &str, select_idx: usize, w
     let bad_json_body: Value = bad_json.json();
     assert_eq!(bad_json_body["error"], "Invalid EXPLAIN request payload");
 
-    app.post("/_lens/explain")
-        .header("x-lens", "1")
+    app.post("/_toolbar/explain")
+        .header("x-toolbar", "1")
         .header("sec-fetch-site", "same-origin")
         .json(json!({ "request_id": "x".repeat(5 * 1024), "query_index": 0 }))
         .await
         .assert_status(StatusCode::PAYLOAD_TOO_LARGE);
 
-    app.post("/_lens/explain")
-        .header("x-lens", "1")
+    app.post("/_toolbar/explain")
+        .header("x-toolbar", "1")
         .header("sec-fetch-site", "same-origin")
         .json(json!({ "request_id": "unknown-request", "query_index": 0 }))
         .await
         .assert_status(StatusCode::NOT_FOUND);
 
-    app.post("/_lens/explain")
-        .header("x-lens", "1")
+    app.post("/_toolbar/explain")
+        .header("x-toolbar", "1")
         .header("sec-fetch-site", "same-origin")
         .json(json!({ "request_id": id, "query_index": 999 }))
         .await
         .assert_status(StatusCode::NOT_FOUND);
 
     let disabled_app = app_with(
-        &[("LENS_ENABLED", "true"), ("LENS_EXPLAIN_ENABLED", "false")],
-        LensServiceProvider::default(),
+        &[
+            ("TOOLBAR_ENABLED", "true"),
+            ("TOOLBAR_EXPLAIN_ENABLED", "false"),
+        ],
+        ToolbarServiceProvider::default(),
     );
     let disabled_res = disabled_app.get("/sql-explain").await;
     disabled_res.assert_ok();
-    let disabled_id = disabled_res.header("x-lens-id").unwrap().to_owned();
+    let disabled_id = disabled_res.header("x-toolbar-id").unwrap().to_owned();
     disabled_app
-        .post("/_lens/explain")
-        .header("x-lens", "1")
+        .post("/_toolbar/explain")
+        .header("x-toolbar", "1")
         .header("sec-fetch-site", "same-origin")
         .json(json!({ "request_id": disabled_id, "query_index": 0 }))
         .await
@@ -1599,14 +1635,14 @@ async fn assert_explain_guards(app: &Application, id: &str, select_idx: usize, w
 #[laravel::test]
 async fn explains_sqlite_queries_and_flags_slow_queries() {
     let app = app_with(
-        &[("LENS_ENABLED", "true")],
-        LensServiceProvider::new()
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::new()
             .with_collector(QueriesCollector::new().with_slow_threshold_ms(0.0)),
     );
 
     let res = app.get("/sql-explain").await;
     res.assert_ok();
-    let id = res.header("x-lens-id").unwrap().to_owned();
+    let id = res.header("x-toolbar-id").unwrap().to_owned();
 
     let detail = fetch_detail(&app, &id).await;
     let queries = find_collector(&detail, "queries");
@@ -1634,8 +1670,8 @@ async fn explains_sqlite_queries_and_flags_slow_queries() {
         .expect("captured write query");
 
     let explain_res = app
-        .post("/_lens/explain")
-        .header("x-lens", "1")
+        .post("/_toolbar/explain")
+        .header("x-toolbar", "1")
         .header("sec-fetch-site", "same-origin")
         .json(json!({ "request_id": id, "query_index": select_idx }))
         .await;
@@ -1668,25 +1704,25 @@ async fn wires_slow_query_env_and_explains_persisted_queries_after_restart() {
     std::fs::create_dir_all(&persist_dir).expect("create profiles dir");
     let persist_str = persist_dir.to_str().unwrap().to_owned();
 
-    let db_file = tmp.path().join("lens.sqlite");
+    let db_file = tmp.path().join("toolbar.sqlite");
     std::fs::File::create(&db_file).expect("create sqlite file");
     let db_url = format!("sqlite://{}", db_file.display());
 
     let (persisted_id, select_idx) = {
         let app1 = app_with(
             &[
-                ("LENS_ENABLED", "true"),
-                ("LENS_SLOW_QUERY_MS", "0"),
-                ("LENS_PERSIST_DIR", persist_str.as_str()),
+                ("TOOLBAR_ENABLED", "true"),
+                ("TOOLBAR_SLOW_QUERY_MS", "0"),
+                ("TOOLBAR_PERSIST_DIR", persist_str.as_str()),
                 ("DATABASE_URL", db_url.as_str()),
             ],
-            LensServiceProvider::default(),
+            ToolbarServiceProvider::default(),
         );
         let res = app1.get("/sql-explain").await;
         res.assert_ok();
-        let id = res.header("x-lens-id").unwrap().to_owned();
+        let id = res.header("x-toolbar-id").unwrap().to_owned();
 
-        let list_payload: Value = app1.get("/_lens/requests").await.json();
+        let list_payload: Value = app1.get("/_toolbar/requests").await.json();
         assert_eq!(list_payload["meta"]["slow_query_ms"], 0.0);
 
         let detail = fetch_detail(&app1, &id).await;
@@ -1710,16 +1746,16 @@ async fn wires_slow_query_env_and_explains_persisted_queries_after_restart() {
 
     let app2 = app_with(
         &[
-            ("LENS_ENABLED", "true"),
-            ("LENS_PERSIST_DIR", persist_str.as_str()),
+            ("TOOLBAR_ENABLED", "true"),
+            ("TOOLBAR_PERSIST_DIR", persist_str.as_str()),
             ("DATABASE_URL", db_url.as_str()),
         ],
-        LensServiceProvider::default(),
+        ToolbarServiceProvider::default(),
     );
 
     let explain_res = app2
-        .post("/_lens/explain")
-        .header("x-lens", "1")
+        .post("/_toolbar/explain")
+        .header("x-toolbar", "1")
         .header("sec-fetch-site", "same-origin")
         .json(json!({ "request_id": persisted_id, "query_index": select_idx }))
         .await;
@@ -1730,13 +1766,13 @@ async fn wires_slow_query_env_and_explains_persisted_queries_after_restart() {
     assert_ne!(explain_body["warnings"].as_array().unwrap().len(), 0);
 }
 
-async fn with_filtered_lens_logging<F: std::future::IntoFuture>(
+async fn with_filtered_toolbar_logging<F: std::future::IntoFuture>(
     app: &Application,
     capture_messages: bool,
     fallback_level: &str,
     future: F,
 ) -> F::Output {
-    let store = app.resolve::<LensStore>().await;
+    let store = app.resolve::<ToolbarStore>().await;
     let subscriber = Registry::default().with(
         store
             .log_layer()
@@ -1767,18 +1803,23 @@ fn assert_telemetry_tabs(detail: &Value) {
 
 #[laravel::test]
 async fn telemetry_collectors_work_at_info_level_and_without_capture_logs() {
-    // 1. Minimal provider with ONLY CacheCollector (no MessagesCollector) and LENS_CAPTURE_LOGS=false
+    // 1. Minimal provider with ONLY CacheCollector (no MessagesCollector) and TOOLBAR_CAPTURE_LOGS=false
     let cache_only_app = app_with(
         &[
-            ("LENS_ENABLED", "true"),
-            ("LENS_CAPTURE_LOGS", "false"),
+            ("TOOLBAR_ENABLED", "true"),
+            ("TOOLBAR_CAPTURE_LOGS", "false"),
             ("LOG_LEVEL", "info"),
         ],
-        LensServiceProvider::empty().with_collector(CacheCollector::new()),
+        ToolbarServiceProvider::empty().with_collector(CacheCollector::new()),
     );
-    assert!(!cache_only_app.config().section::<LensConfig>().capture_logs);
+    assert!(
+        !cache_only_app
+            .config()
+            .section::<ToolbarConfig>()
+            .capture_logs
+    );
 
-    let cache_res = with_filtered_lens_logging(
+    let cache_res = with_filtered_toolbar_logging(
         &cache_only_app,
         false,
         "info",
@@ -1786,27 +1827,28 @@ async fn telemetry_collectors_work_at_info_level_and_without_capture_logs() {
     )
     .await;
     cache_res.assert_ok();
-    let cache_detail = fetch_detail(&cache_only_app, cache_res.header("x-lens-id").unwrap()).await;
+    let cache_detail =
+        fetch_detail(&cache_only_app, cache_res.header("x-toolbar-id").unwrap()).await;
     assert_eq!(cache_detail["collectors"].as_array().unwrap().len(), 1);
     let cache_tab = find_collector(&cache_detail, "cache");
     assert_eq!(cache_tab["badge"]["count"], 1);
     assert_eq!(cache_tab["data"]["hits"], 1);
     assert_eq!(cache_tab["data"]["events"][0]["key"], "users:1");
 
-    // 2. All telemetry collectors without MessagesCollector + LENS_CAPTURE_LOGS=false at LOG_LEVEL=info
+    // 2. All telemetry collectors without MessagesCollector + TOOLBAR_CAPTURE_LOGS=false at LOG_LEVEL=info
     let telemetry_app = app_with(
         &[
-            ("LENS_ENABLED", "true"),
-            ("LENS_CAPTURE_LOGS", "false"),
+            ("TOOLBAR_ENABLED", "true"),
+            ("TOOLBAR_CAPTURE_LOGS", "false"),
             ("LOG_LEVEL", "info"),
         ],
-        LensServiceProvider::empty()
+        ToolbarServiceProvider::empty()
             .with_collector(CacheCollector::new())
             .with_collector(HttpClientCollector::new())
             .with_collector(MailCollector::new())
             .with_collector(ViewsCollector::new()),
     );
-    let tel_res = with_filtered_lens_logging(
+    let tel_res = with_filtered_toolbar_logging(
         &telemetry_app,
         false,
         "info",
@@ -1814,18 +1856,19 @@ async fn telemetry_collectors_work_at_info_level_and_without_capture_logs() {
     )
     .await;
     tel_res.assert_ok();
-    let tel_detail = fetch_detail(&telemetry_app, tel_res.header("x-lens-id").unwrap()).await;
+    let tel_detail = fetch_detail(&telemetry_app, tel_res.header("x-toolbar-id").unwrap()).await;
     assert_telemetry_tabs(&tel_detail);
 
     // 3. Default provider at LOG_LEVEL=info captures telemetry without leaking DEBUG telemetry to Messages
     let default_app = app_with(
-        &[("LENS_ENABLED", "true"), ("LOG_LEVEL", "info")],
-        LensServiceProvider::default(),
+        &[("TOOLBAR_ENABLED", "true"), ("LOG_LEVEL", "info")],
+        ToolbarServiceProvider::default(),
     );
     let def_res =
-        with_filtered_lens_logging(&default_app, true, "info", default_app.get("/telemetry")).await;
+        with_filtered_toolbar_logging(&default_app, true, "info", default_app.get("/telemetry"))
+            .await;
     def_res.assert_ok();
-    let def_detail = fetch_detail(&default_app, def_res.header("x-lens-id").unwrap()).await;
+    let def_detail = fetch_detail(&default_app, def_res.header("x-toolbar-id").unwrap()).await;
     assert_telemetry_tabs(&def_detail);
     let msg_texts: Vec<&str> = find_collector(&def_detail, "messages")["data"]["items"]
         .as_array()
@@ -1838,7 +1881,10 @@ async fn telemetry_collectors_work_at_info_level_and_without_capture_logs() {
 
 #[laravel::test]
 async fn redacts_redirect_locations_preserves_307_308_and_ignores_external_redirects() {
-    let app = app_with(&[("LENS_ENABLED", "true")], LensServiceProvider::default());
+    let app = app_with(
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::default(),
+    );
 
     // 1. Secret query param in Location is redacted in redirect_to & response_headers, yet still links GET /after-login
     let secret_redir = app
@@ -1846,11 +1892,11 @@ async fn redacts_redirect_locations_preserves_307_308_and_ignores_external_redir
         .header("sec-fetch-site", "same-origin")
         .await;
     secret_redir.assert_status(StatusCode::FOUND);
-    let secret_redir_id = secret_redir.header("x-lens-id").unwrap().to_owned();
+    let secret_redir_id = secret_redir.header("x-toolbar-id").unwrap().to_owned();
 
     let after_secret = app.get("/after-login").await;
     after_secret.assert_ok();
-    let after_secret_id = after_secret.header("x-lens-id").unwrap().to_owned();
+    let after_secret_id = after_secret.header("x-toolbar-id").unwrap().to_owned();
 
     let secret_detail = fetch_detail(&app, &secret_redir_id).await;
     assert_eq!(
@@ -1878,11 +1924,11 @@ async fn redacts_redirect_locations_preserves_307_308_and_ignores_external_redir
             .header("sec-fetch-site", "same-origin")
             .await;
         redir.assert_status(expected_status);
-        let redir_id = redir.header("x-lens-id").unwrap().to_owned();
+        let redir_id = redir.header("x-toolbar-id").unwrap().to_owned();
 
         let wrong_method = app.get("/after-login").await;
         wrong_method.assert_ok();
-        let wrong_detail = fetch_detail(&app, wrong_method.header("x-lens-id").unwrap()).await;
+        let wrong_detail = fetch_detail(&app, wrong_method.header("x-toolbar-id").unwrap()).await;
         assert!(wrong_detail["redirect_from"].is_null());
 
         let right_method = app
@@ -1890,7 +1936,7 @@ async fn redacts_redirect_locations_preserves_307_308_and_ignores_external_redir
             .header("sec-fetch-site", "same-origin")
             .await;
         right_method.assert_ok();
-        let right_detail = fetch_detail(&app, right_method.header("x-lens-id").unwrap()).await;
+        let right_detail = fetch_detail(&app, right_method.header("x-toolbar-id").unwrap()).await;
         assert_eq!(right_detail["redirect_from"], redir_id);
         assert_eq!(
             right_detail["redirect_from_label"],
@@ -1903,21 +1949,24 @@ async fn redacts_redirect_locations_preserves_307_308_and_ignores_external_redir
     ext.assert_status(StatusCode::FOUND);
     let home = app.get("/").await;
     home.assert_ok();
-    let home_detail = fetch_detail(&app, home.header("x-lens-id").unwrap()).await;
+    let home_detail = fetch_detail(&app, home.header("x-toolbar-id").unwrap()).await;
     assert!(home_detail["redirect_from"].is_null());
     assert!(home_detail["redirect_from_label"].is_null());
 }
 
 #[laravel::test]
 async fn discovers_observed_routes_and_enforces_security_across_all_endpoints() {
-    let app = app_with(&[("LENS_ENABLED", "true")], LensServiceProvider::default());
+    let app = app_with(
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::default(),
+    );
 
     // Hit /hello WITHOUT calling register_routes(&app)
     let hello_res = app.get("/hello").await;
     hello_res.assert_ok();
-    let hello_id = hello_res.header("x-lens-id").unwrap().to_owned();
+    let hello_id = hello_res.header("x-toolbar-id").unwrap().to_owned();
 
-    let routes_res = app.get("/_lens/routes").await;
+    let routes_res = app.get("/_toolbar/routes").await;
     routes_res.assert_ok();
     let routes_payload: Value = routes_res.json();
     let routes = routes_payload["routes"].as_array().unwrap();
@@ -1934,10 +1983,10 @@ async fn discovers_observed_routes_and_enforces_security_across_all_endpoints() 
     );
     assert!(observed["handler"].as_str().is_some_and(|h| !h.is_empty()));
 
-    // Enforce Host, Sec-Fetch-Site, and Origin checks on /_lens/routes and /_lens/requests/{id}
+    // Enforce Host, Sec-Fetch-Site, and Origin checks on /_toolbar/routes and /_toolbar/requests/{id}
     for path in [
-        "/_lens/routes".to_owned(),
-        format!("/_lens/requests/{hello_id}"),
+        "/_toolbar/routes".to_owned(),
+        format!("/_toolbar/requests/{hello_id}"),
     ] {
         app.get(&path)
             .header("host", "evil.example:8000")
@@ -1957,20 +2006,20 @@ async fn discovers_observed_routes_and_enforces_security_across_all_endpoints() 
     #[cfg(feature = "database")]
     {
         let payload = json!({ "request_id": hello_id, "query_index": 0 });
-        app.post("/_lens/explain")
-            .header("x-lens", "1")
+        app.post("/_toolbar/explain")
+            .header("x-toolbar", "1")
             .header("host", "evil.example:8000")
             .json(&payload)
             .await
             .assert_status(StatusCode::FORBIDDEN);
-        app.post("/_lens/explain")
-            .header("x-lens", "1")
+        app.post("/_toolbar/explain")
+            .header("x-toolbar", "1")
             .header("sec-fetch-site", "cross-site")
             .json(&payload)
             .await
             .assert_status(StatusCode::FORBIDDEN);
-        app.post("/_lens/explain")
-            .header("x-lens", "1")
+        app.post("/_toolbar/explain")
+            .header("x-toolbar", "1")
             .header("host", "localhost:8000")
             .header("origin", "https://evil.test")
             .json(&payload)
@@ -1981,13 +2030,16 @@ async fn discovers_observed_routes_and_enforces_security_across_all_endpoints() 
 
 #[laravel::test]
 async fn infers_default_auth_from_session_or_inertia_redacts_session_id_and_route_params() {
-    let app = app_with(&[("LENS_ENABLED", "true")], LensServiceProvider::default());
+    let app = app_with(
+        &[("TOOLBAR_ENABLED", "true")],
+        ToolbarServiceProvider::default(),
+    );
 
     // 1. Default session-inferred AuthCollector, masked session ID, _old_input & errors (Warning badge)
     let session_res = app.get("/session-auth").await;
     session_res.assert_ok();
     let raw_session_id = session_res.text();
-    let session_req_id = session_res.header("x-lens-id").unwrap().to_owned();
+    let session_req_id = session_res.header("x-toolbar-id").unwrap().to_owned();
     let session_detail = fetch_detail(&app, &session_req_id).await;
 
     let session = find_collector(&session_detail, "session");
@@ -2015,7 +2067,7 @@ async fn infers_default_auth_from_session_or_inertia_redacts_session_id_and_rout
     // 2. Default AuthCollector Inertia props fallback (with redaction)
     let inertia_res = app.get("/inertia-html").await;
     inertia_res.assert_ok();
-    let inertia_detail = fetch_detail(&app, inertia_res.header("x-lens-id").unwrap()).await;
+    let inertia_detail = fetch_detail(&app, inertia_res.header("x-toolbar-id").unwrap()).await;
     let inertia_auth = find_collector(&inertia_detail, "auth");
     assert_eq!(inertia_auth["data"]["authenticated"], true);
     assert_eq!(inertia_auth["data"]["user_label"], "Ada");
@@ -2026,7 +2078,7 @@ async fn infers_default_auth_from_session_or_inertia_redacts_session_id_and_rout
     // 3. Sensitive route param is redacted in RouteCollector
     let reset_res = app.get("/reset/super-secret-reset-token").await;
     reset_res.assert_ok();
-    let reset_detail = fetch_detail(&app, reset_res.header("x-lens-id").unwrap()).await;
+    let reset_detail = fetch_detail(&app, reset_res.header("x-toolbar-id").unwrap()).await;
     let route = find_collector(&reset_detail, "route");
     assert_eq!(route["data"]["uri"], "/reset/{token}");
     assert_eq!(route["data"]["params"], json!([["token", "[redacted]"]]));

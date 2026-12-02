@@ -14,8 +14,8 @@ use crate::redact::cap_json_value;
 use super::mutex_lock;
 use super::types::{
     CapturedCacheEvent, CapturedException, CapturedHttpCall, CapturedMail, CapturedQuery,
-    CapturedView, LensMessage, MAX_FIELDS_PER_MESSAGE, MailKind, MessageLevel, MessageMetadata,
-    TimelineSpan, TracingSpan, cap_string, cap_string_map, now_ms,
+    CapturedView, MAX_FIELDS_PER_MESSAGE, MailKind, MessageLevel, MessageMetadata, TimelineSpan,
+    ToolbarMessage, TracingSpan, cap_string, cap_string_map, now_ms,
 };
 
 tokio::task_local! {
@@ -25,7 +25,7 @@ tokio::task_local! {
 #[derive(Default)]
 pub(crate) struct RequestData {
     pub(crate) queries: Vec<CapturedQuery>,
-    pub(crate) messages: Vec<LensMessage>,
+    pub(crate) messages: Vec<ToolbarMessage>,
     pub(crate) spans: Vec<TimelineSpan>,
     pub(crate) exceptions: Vec<CapturedException>,
     pub(crate) cache_events: Vec<CapturedCacheEvent>,
@@ -93,7 +93,7 @@ impl ActiveBuffer {
         meta: MessageMetadata,
     ) -> bool {
         if self.data.messages.len() < self.max_entries {
-            self.data.messages.push(LensMessage {
+            self.data.messages.push(ToolbarMessage {
                 level,
                 message: cap_string(message),
                 target: meta.target.map(cap_string),
@@ -360,7 +360,7 @@ impl RequestScope {
         snapshot
     }
 
-    /// Runs `future` with this [`RequestScope`] active so Lens helpers and queries
+    /// Runs `future` with this [`RequestScope`] active so Toolbar helpers and queries
     /// inside spawned tasks record into this request.
     pub async fn run<F: Future>(&self, future: F) -> F::Output {
         run_in_scope(self.clone(), future).await

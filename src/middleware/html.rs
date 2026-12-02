@@ -9,8 +9,8 @@ use serde_json::Value;
 use crate::redact::redact_json_value;
 use crate::store::{MAX_STRING_BYTES, TRUNCATED_SUFFIX, cap_string};
 
-const CORE_SCRIPT_PATH: &str = "/vendor/lens/lens.js";
-const SCRIPT_MARKER: &str = "data-laravel-rust-lens";
+const CORE_SCRIPT_PATH: &str = "/vendor/toolbar/toolbar.js";
+const SCRIPT_MARKER: &str = "data-laravel-rs-toolbar";
 const CSP_HEADER: HeaderName = HeaderName::from_static("content-security-policy");
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -406,7 +406,7 @@ mod tests {
         };
         let injected = inject_scripts(
             html,
-            "/_lens",
+            "/_toolbar",
             &[r#"/ext.js?a=1&b="2""#.to_owned()],
             &nonces,
         )
@@ -416,15 +416,15 @@ mod tests {
         assert!(injected.contains(r#"data-style-nonce="sty456""#));
         assert!(injected.contains(r#"src="/ext.js?a=1&amp;b=&quot;2&quot;""#));
         assert!(injected.ends_with("</BODY></html>"));
-        assert!(inject_scripts(&injected, "/_lens", &[], &CspNonces::default()).is_none());
+        assert!(inject_scripts(&injected, "/_toolbar", &[], &CspNonces::default()).is_none());
 
         assert!(
-            inject_scripts("<li>fragment</li>", "/_lens", &[], &CspNonces::default()).is_none()
+            inject_scripts("<li>fragment</li>", "/_toolbar", &[], &CspNonces::default()).is_none()
         );
         assert!(
             inject_scripts(
                 r#"<html><body><script>const s = "</body>";</script>"#,
-                "/_lens",
+                "/_toolbar",
                 &[],
                 &CspNonces::default(),
             )
@@ -433,7 +433,7 @@ mod tests {
         assert!(
             inject_scripts(
                 "<html><body><!-- </body> --></html>",
-                "/_lens",
+                "/_toolbar",
                 &[],
                 &CspNonces::default(),
             )
@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(nonces.script.as_deref(), Some("SameNonce"));
         assert_eq!(nonces.style.as_deref(), Some("SameNonce"));
 
-        let injected = inject_scripts("<html><body></body></html>", "/_lens", &[], &nonces)
+        let injected = inject_scripts("<html><body></body></html>", "/_toolbar", &[], &nonces)
             .expect("injected html");
         assert!(injected.contains(r#"nonce="SameNonce""#));
         assert!(

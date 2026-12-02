@@ -124,7 +124,7 @@ impl DiskPersistence {
             tracing::debug!(
                 dir = %self.inner.dir.display(),
                 error = %err,
-                "dropping lens persistence save because background queue is full or closed"
+                "dropping toolbar persistence save because background queue is full or closed"
             );
         }
     }
@@ -221,7 +221,7 @@ impl DiskPersistence {
                         tracing::debug!(
                             path = %path.display(),
                             id = %profile.id,
-                            "skipping persisted lens profile with unsafe id"
+                            "skipping persisted toolbar profile with unsafe id"
                         );
                         continue;
                     }
@@ -231,7 +231,7 @@ impl DiskPersistence {
                     tracing::debug!(
                         path = %path.display(),
                         error = %err,
-                        "skipping malformed persisted lens profile"
+                        "skipping malformed persisted toolbar profile"
                     );
                 }
             }
@@ -266,7 +266,7 @@ impl DiskPersistence {
         let generation = Arc::clone(&self.inner.generation);
 
         match thread::Builder::new()
-            .name("laravel-lens-persist".to_owned())
+            .name("laravel-toolbar-persist".to_owned())
             .spawn(move || worker_loop(&dir, max_requests, &generation, &rx))
         {
             Ok(handle) => {
@@ -283,7 +283,7 @@ impl DiskPersistence {
                 tracing::debug!(
                     dir = %self.inner.dir.display(),
                     error = %err,
-                    "failed to spawn lens persistence worker thread"
+                    "failed to spawn toolbar persistence worker thread"
                 );
                 None
             }
@@ -340,7 +340,7 @@ fn collect_profile_candidates(dir: &Path) -> Vec<(FileSortKey, PathBuf)> {
             tracing::debug!(
                 dir = %dir.display(),
                 error = %err,
-                "failed to read lens persistence directory"
+                "failed to read toolbar persistence directory"
             );
             return Vec::new();
         }
@@ -354,14 +354,14 @@ fn collect_profile_candidates(dir: &Path) -> Vec<(FileSortKey, PathBuf)> {
                 tracing::debug!(
                     dir = %dir.display(),
                     error = %err,
-                    "failed to read entry in lens persistence directory"
+                    "failed to read entry in toolbar persistence directory"
                 );
                 continue;
             }
         };
 
         let file_name = entry.file_name();
-        if !is_lens_profile_name(&file_name) {
+        if !is_toolbar_profile_name(&file_name) {
             continue;
         }
 
@@ -372,7 +372,7 @@ fn collect_profile_candidates(dir: &Path) -> Vec<(FileSortKey, PathBuf)> {
                 tracing::debug!(
                     path = %path.display(),
                     error = %err,
-                    "failed to inspect lens persistence entry"
+                    "failed to inspect toolbar persistence entry"
                 );
                 continue;
             }
@@ -399,14 +399,14 @@ fn verify_existing_dir_not_symlink(dir: &Path) -> bool {
             if meta.file_type().is_symlink() {
                 tracing::debug!(
                     dir = %dir.display(),
-                    "refusing to access symlinked lens persistence directory"
+                    "refusing to access symlinked toolbar persistence directory"
                 );
                 return false;
             }
             if !meta.file_type().is_dir() {
                 tracing::debug!(
                     dir = %dir.display(),
-                    "refusing to access non-directory lens persistence path"
+                    "refusing to access non-directory toolbar persistence path"
                 );
                 return false;
             }
@@ -414,7 +414,7 @@ fn verify_existing_dir_not_symlink(dir: &Path) -> bool {
             if is_world_writable_sticky(&meta) {
                 tracing::debug!(
                     dir = %dir.display(),
-                    "refusing to access world-writable sticky directory for lens persistence"
+                    "refusing to access world-writable sticky directory for toolbar persistence"
                 );
                 return false;
             }
@@ -425,7 +425,7 @@ fn verify_existing_dir_not_symlink(dir: &Path) -> bool {
             tracing::debug!(
                 dir = %dir.display(),
                 error = %err,
-                "failed to inspect lens persistence directory"
+                "failed to inspect toolbar persistence directory"
             );
             false
         }
@@ -438,7 +438,7 @@ fn ensure_safe_dir(dir: &Path) -> bool {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                 tracing::debug!(
                     dir = %dir.display(),
-                    "refusing to write to symlinked or non-directory lens persistence path"
+                    "refusing to write to symlinked or non-directory toolbar persistence path"
                 );
                 return false;
             }
@@ -448,7 +448,7 @@ fn ensure_safe_dir(dir: &Path) -> bool {
                 if is_world_writable_sticky(&meta) {
                     tracing::debug!(
                         dir = %dir.display(),
-                        "refusing to write to world-writable sticky directory for lens persistence"
+                        "refusing to write to world-writable sticky directory for toolbar persistence"
                     );
                     return false;
                 }
@@ -460,7 +460,7 @@ fn ensure_safe_dir(dir: &Path) -> bool {
                     tracing::debug!(
                         dir = %dir.display(),
                         error = %err,
-                        "refusing to write to group/world-writable lens persistence directory"
+                        "refusing to write to group/world-writable toolbar persistence directory"
                     );
                     return false;
                 }
@@ -472,7 +472,7 @@ fn ensure_safe_dir(dir: &Path) -> bool {
             tracing::debug!(
                 dir = %dir.display(),
                 error = %err,
-                "failed to inspect lens persistence directory before create"
+                "failed to inspect toolbar persistence directory before create"
             );
             return false;
         }
@@ -482,7 +482,7 @@ fn ensure_safe_dir(dir: &Path) -> bool {
         tracing::debug!(
             dir = %dir.display(),
             error = %err,
-            "failed to create lens persistence directory"
+            "failed to create toolbar persistence directory"
         );
         return false;
     }
@@ -522,7 +522,7 @@ fn read_bounded_profile_file(path: &Path) -> Option<Vec<u8>> {
             tracing::debug!(
                 path = %path.display(),
                 error = %err,
-                "failed to lstat persisted lens profile"
+                "failed to lstat persisted toolbar profile"
             );
             return None;
         }
@@ -530,7 +530,7 @@ fn read_bounded_profile_file(path: &Path) -> Option<Vec<u8>> {
     if !symlink_meta.file_type().is_file() {
         tracing::debug!(
             path = %path.display(),
-            "skipping symlink or non-regular persisted lens profile"
+            "skipping symlink or non-regular persisted toolbar profile"
         );
         return None;
     }
@@ -541,7 +541,7 @@ fn read_bounded_profile_file(path: &Path) -> Option<Vec<u8>> {
             tracing::debug!(
                 path = %path.display(),
                 error = %err,
-                "failed to open persisted lens profile"
+                "failed to open persisted toolbar profile"
             );
             return None;
         }
@@ -553,7 +553,7 @@ fn read_bounded_profile_file(path: &Path) -> Option<Vec<u8>> {
             tracing::debug!(
                 path = %path.display(),
                 error = %err,
-                "failed to stat persisted lens profile"
+                "failed to stat persisted toolbar profile"
             );
             return None;
         }
@@ -564,7 +564,7 @@ fn read_bounded_profile_file(path: &Path) -> Option<Vec<u8>> {
             path = %path.display(),
             bytes = file_meta.len(),
             max_bytes = MAX_PROFILE_FILE_BYTES,
-            "skipping oversized or non-regular persisted lens profile"
+            "skipping oversized or non-regular persisted toolbar profile"
         );
         return None;
     }
@@ -575,7 +575,7 @@ fn read_bounded_profile_file(path: &Path) -> Option<Vec<u8>> {
         if (symlink_meta.dev(), symlink_meta.ino()) != (file_meta.dev(), file_meta.ino()) {
             tracing::debug!(
                 path = %path.display(),
-                "skipping persisted lens profile whose inode changed between lstat and open"
+                "skipping persisted toolbar profile whose inode changed between lstat and open"
             );
             return None;
         }
@@ -587,7 +587,7 @@ fn read_bounded_profile_file(path: &Path) -> Option<Vec<u8>> {
         tracing::debug!(
             path = %path.display(),
             error = %err,
-            "failed to read persisted lens profile"
+            "failed to read persisted toolbar profile"
         );
         return None;
     }
@@ -596,7 +596,7 @@ fn read_bounded_profile_file(path: &Path) -> Option<Vec<u8>> {
         tracing::debug!(
             path = %path.display(),
             max_bytes = MAX_PROFILE_FILE_BYTES,
-            "skipping persisted lens profile that exceeded byte cap during read"
+            "skipping persisted toolbar profile that exceeded byte cap during read"
         );
         return None;
     }
@@ -612,7 +612,7 @@ fn save_profile_sync(dir: &Path, max_requests: usize, profile: &RequestProfile) 
     let Some(safe_id) = safe_filename(&profile.id) else {
         tracing::debug!(
             id = %profile.id,
-            "refusing to persist lens profile with unsafe id"
+            "refusing to persist toolbar profile with unsafe id"
         );
         return;
     };
@@ -627,7 +627,7 @@ fn save_profile_sync(dir: &Path, max_requests: usize, profile: &RequestProfile) 
             tracing::debug!(
                 id = %profile.id,
                 error = %err,
-                "failed to serialize lens profile for persistence"
+                "failed to serialize toolbar profile for persistence"
             );
             return;
         }
@@ -645,7 +645,7 @@ fn save_profile_sync(dir: &Path, max_requests: usize, profile: &RequestProfile) 
             tracing::debug!(
                 path = %tmp_path.display(),
                 error = %err,
-                "failed to create temporary lens profile file"
+                "failed to create temporary toolbar profile file"
             );
             return;
         }
@@ -655,7 +655,7 @@ fn save_profile_sync(dir: &Path, max_requests: usize, profile: &RequestProfile) 
         tracing::debug!(
             path = %tmp_path.display(),
             error = %err,
-            "failed to write temporary lens profile file"
+            "failed to write temporary toolbar profile file"
         );
         drop(file);
         let _ = fs::remove_file(&tmp_path);
@@ -668,7 +668,7 @@ fn save_profile_sync(dir: &Path, max_requests: usize, profile: &RequestProfile) 
             from = %tmp_path.display(),
             to = %final_path.display(),
             error = %err,
-            "failed to finalize persisted lens profile file"
+            "failed to finalize persisted toolbar profile file"
         );
         let _ = fs::remove_file(&tmp_path);
         return;
@@ -689,7 +689,7 @@ fn clear_sync(dir: &Path) {
             tracing::debug!(
                 dir = %dir.display(),
                 error = %err,
-                "failed to read lens persistence directory during clear"
+                "failed to read toolbar persistence directory during clear"
             );
             return;
         }
@@ -702,14 +702,14 @@ fn clear_sync(dir: &Path) {
                 tracing::debug!(
                     dir = %dir.display(),
                     error = %err,
-                    "failed to read entry during lens persistence clear"
+                    "failed to read entry during toolbar persistence clear"
                 );
                 continue;
             }
         };
 
         let file_name = entry.file_name();
-        if !is_lens_profile_name(&file_name) && !is_lens_temp_name(&file_name) {
+        if !is_toolbar_profile_name(&file_name) && !is_toolbar_temp_name(&file_name) {
             continue;
         }
 
@@ -724,7 +724,7 @@ fn clear_sync(dir: &Path) {
             tracing::debug!(
                 path = %path.display(),
                 error = %err,
-                "failed to remove persisted lens profile file"
+                "failed to remove persisted toolbar profile file"
             );
         }
     }
@@ -757,7 +757,7 @@ fn prune_excess_files(dir: &Path, max_requests: usize, keep_path: &Path) {
             tracing::debug!(
                 path = %path.display(),
                 error = %err,
-                "failed to prune old persisted lens profile"
+                "failed to prune old persisted toolbar profile"
             );
         }
     }
@@ -857,22 +857,22 @@ fn is_legacy_profile_stem(stem: &str) -> bool {
         && seq_part.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_lens_profile_stem(stem: &str) -> bool {
+fn is_toolbar_profile_stem(stem: &str) -> bool {
     split_timestamp_prefix(stem).is_some_and(|(_, id)| safe_filename(id).is_some())
         || is_legacy_profile_stem(stem)
 }
 
-fn is_lens_profile_name(name: &OsStr) -> bool {
+fn is_toolbar_profile_name(name: &OsStr) -> bool {
     name.to_str()
         .and_then(|s| s.strip_suffix(".json"))
-        .is_some_and(is_lens_profile_stem)
+        .is_some_and(is_toolbar_profile_stem)
 }
 
-fn is_lens_temp_name(name: &OsStr) -> bool {
+fn is_toolbar_temp_name(name: &OsStr) -> bool {
     let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".json.tmp")) else {
         return false;
     };
-    if is_lens_profile_stem(stem) {
+    if is_toolbar_profile_stem(stem) {
         return true;
     }
     let Some((before_seq, seq)) = stem.rsplit_once('.') else {
@@ -885,7 +885,7 @@ fn is_lens_temp_name(name: &OsStr) -> bool {
         && pid.bytes().all(|b| b.is_ascii_digit())
         && !seq.is_empty()
         && seq.bytes().all(|b| b.is_ascii_digit())
-        && is_lens_profile_stem(profile_stem)
+        && is_toolbar_profile_stem(profile_stem)
 }
 
 #[cfg(test)]
@@ -903,8 +903,8 @@ mod tests {
             static COUNTER: AtomicU64 = AtomicU64::new(1);
             let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
-            let path =
-                std::env::temp_dir().join(format!("laravel-rust-lens-persist-{label}-{pid}-{seq}"));
+            let path = std::env::temp_dir()
+                .join(format!("laravel-rs-toolbar-persist-{label}-{pid}-{seq}"));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).expect("create test temp directory");
             Self(path)
@@ -997,7 +997,7 @@ mod tests {
         let json_files: Vec<_> = fs::read_dir(tmp.path())
             .expect("read temp dir")
             .filter_map(Result::ok)
-            .filter(|e| is_lens_profile_name(&e.file_name()))
+            .filter(|e| is_toolbar_profile_name(&e.file_name()))
             .collect();
         assert_eq!(json_files.len(), 2);
 
@@ -1121,12 +1121,14 @@ mod tests {
         persistence.clear();
 
         assert!(tmp.path().is_dir());
-        let remaining_lens: Vec<_> = fs::read_dir(tmp.path())
+        let remaining_toolbar: Vec<_> = fs::read_dir(tmp.path())
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|e| is_lens_profile_name(&e.file_name()) || is_lens_temp_name(&e.file_name()))
+            .filter(|e| {
+                is_toolbar_profile_name(&e.file_name()) || is_toolbar_temp_name(&e.file_name())
+            })
             .collect();
-        assert!(remaining_lens.is_empty());
+        assert!(remaining_toolbar.is_empty());
         assert!(
             tmp.path().join("package.json").is_file(),
             "unrelated package.json must NOT be deleted by clear_sync"

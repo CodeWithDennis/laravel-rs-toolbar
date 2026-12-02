@@ -1,10 +1,10 @@
-# laravel-rust-lens
+# laravel-rs-toolbar
 
 A lightweight developer toolbar for [`laravel-rust`](https://crates.io/crates/laravel-rust) apps — inspect SQL queries, request timelines, logs, Inertia props, cache, session, auth, and more right inside your browser.
 
-![laravel-rust-lens Queries and EXPLAIN running in a Laravel Rust app](docs/screenshot.png)
+![laravel-rs-toolbar Queries and EXPLAIN running in a Laravel Rust app](docs/screenshot.png)
 
-## Why Use Lens?
+## Why Use Toolbar?
 
 - **No frontend setup** — ships as a single embedded script with no npm packages or bundler config.
 - **Zero production overhead** — turns on automatically only when `APP_ENV=local` and `APP_DEBUG=true`.
@@ -17,35 +17,35 @@ A lightweight developer toolbar for [`laravel-rust`](https://crates.io/crates/la
 
 ### 1. Add the dependency to `Cargo.toml`
 
-Open the `Cargo.toml` file in the root of your Laravel Rust project (similar to `composer.json` in PHP) and add `laravel-rust-lens` under `[dependencies]`:
+Open the `Cargo.toml` file in the root of your Laravel Rust project (similar to `composer.json` in PHP) and add `laravel-rs-toolbar` under `[dependencies]`:
 
 ```toml
 [dependencies]
 laravel-rust = { version = "0.1", features = ["database-sqlite"] }
-laravel-rust-lens = { version = "0.3", features = ["database"] }
+laravel-rs-toolbar = { version = "0.1", features = ["database"] }
 ```
 
 Or run this from your project folder:
 
 ```bash
-cargo add laravel-rust-lens --features database
+cargo add laravel-rs-toolbar --features database
 ```
 
 > If your app doesn't use a database, leave off `features = ["database"]`.
 
 ### 2. Register the provider in `src/app.rs`
 
-Open `src/app.rs` and add `LensServiceProvider::default()` inside `.with_providers(...)`:
+Open `src/app.rs` and add `ToolbarServiceProvider::default()` inside `.with_providers(...)`:
 
 ```rust
 use laravel::Application;
 use laravel::foundation::ApplicationBuilder;
-use laravel_rust_lens::LensServiceProvider;
+use laravel_rs_toolbar::ToolbarServiceProvider;
 
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_providers(|providers| {
-            providers.add(LensServiceProvider::default());
+            providers.add(ToolbarServiceProvider::default());
         })
 }
 ```
@@ -59,7 +59,7 @@ APP_ENV=local
 APP_DEBUG=true
 ```
 
-Visit any page in your browser and the **Lens** bar will appear at the bottom of the screen. Press **`Alt+Shift+L`** anytime to open or close it.
+Visit any page in your browser and the **Toolbar** will appear at the bottom of the screen. Press **`Alt+Shift+L`** anytime to open or close it.
 
 ---
 
@@ -71,13 +71,13 @@ See every SQL query your page ran with syntax highlighting, bound values, durati
 
 ### Timeline Waterfall
 
-![laravel-rust-lens Timeline Waterfall showing spans, SQL, cache, HTTP, and logs](docs/screenshot-timeline.png)
+![laravel-rs-toolbar Timeline Waterfall showing spans, SQL, cache, HTTP, and logs](docs/screenshot-timeline.png)
 
 See where your request spent its time in one chronological waterfall — combining SQL queries, cache lookups, outbound HTTP calls, logs, views, and code spans.
 
 ### Inertia Views, Session, Auth & Automatic Redaction
 
-![laravel-rust-lens Views tab showing Inertia props with automatic redaction](docs/screenshot-views.png)
+![laravel-rs-toolbar Views tab showing Inertia props with automatic redaction](docs/screenshot-views.png)
 
 Inspect Inertia page props, rendered templates, session data, flash messages, and auth state — with sensitive fields automatically scrubbed to `[redacted]`.
 
@@ -114,29 +114,29 @@ Add any of these to your `.env` file when you need them:
 ```env
 # Click file.rs:line links to jump straight into your editor
 # Presets: cursor, vscode, zed, rustrover, phpstorm, idea, sublime, windsurf
-LENS_EDITOR=cursor
+TOOLBAR_EDITOR=cursor
 
 # Keep request history across server restarts
-LENS_PERSIST_DIR=storage/lens
+TOOLBAR_PERSIST_DIR=storage/toolbar
 
 # Flag SQL queries slower than N milliseconds (default: 50)
-LENS_SLOW_QUERY_MS=50
+TOOLBAR_SLOW_QUERY_MS=50
 
-# Explicitly force Lens on or off (useful in tests)
-LENS_ENABLED=true
+# Explicitly force Toolbar on or off (useful in tests)
+TOOLBAR_ENABLED=true
 ```
 
 ### Timing a block of code
 
-Wrap any async block with `laravel_rust_lens::measure` to plot it on the **Timeline**:
+Wrap any async block with `laravel_rs_toolbar::measure` to plot it on the **Timeline**:
 
 ```rust
-let users = laravel_rust_lens::measure("load_users", async {
+let users = laravel_rs_toolbar::measure("load_users", async {
     load_users().await
 }).await;
 ```
 
-You can also add custom tabs with `.with_collector(...)`, remove built-in tabs with `.without_collector("mail")`, or register all routes upfront for **Browse All Routes** with `laravel_rust_lens::register_routes(&app).await`.
+You can also add custom tabs with `.with_collector(...)`, remove built-in tabs with `.without_collector("mail")`, or register all routes upfront for **Browse All Routes** with `laravel_rs_toolbar::register_routes(&app).await`.
 
 ---
 

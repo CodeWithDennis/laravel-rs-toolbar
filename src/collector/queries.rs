@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::collector::{Badge, BadgeTone, BootContext, CollectContext, Collector, RegisterContext};
-use crate::config::{DEFAULT_SLOW_QUERY_MS, LensConfig};
+use crate::config::{DEFAULT_SLOW_QUERY_MS, ToolbarConfig};
 use crate::sql::{SqlDialect, exact_query_key, validate_explainable_sql};
 use crate::store::{CapturedBinding, CapturedQuery};
 
@@ -46,7 +46,7 @@ impl QueriesCollector {
     pub const ID: &'static str = "queries";
 
     /// Creates a new [`QueriesCollector`] using the default slow query threshold
-    /// (overridden by `LENS_SLOW_QUERY_MS` during registration).
+    /// (overridden by `TOOLBAR_SLOW_QUERY_MS` during registration).
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -55,7 +55,7 @@ impl QueriesCollector {
         }
     }
 
-    /// Sets an explicit slow query threshold in milliseconds, overriding `LENS_SLOW_QUERY_MS`.
+    /// Sets an explicit slow query threshold in milliseconds, overriding `TOOLBAR_SLOW_QUERY_MS`.
     #[must_use]
     pub fn with_slow_threshold_ms(mut self, ms: f64) -> Self {
         if ms.is_finite() && ms >= 0.0 {
@@ -87,7 +87,7 @@ impl Collector for QueriesCollector {
             let slow_ms = cx
                 .registrar()
                 .config()
-                .section::<LensConfig>()
+                .section::<ToolbarConfig>()
                 .slow_query_ms;
             if slow_ms.is_finite() && slow_ms >= 0.0 {
                 self.slow_threshold_ms

@@ -4,7 +4,7 @@ use laravel::routing::Routing;
 use laravel::testing::MakesHttpRequests;
 use serde_json::Value;
 
-use laravel_rust_lens::LensServiceProvider;
+use laravel_rs_toolbar::ToolbarServiceProvider;
 
 const TEST_APP_KEY: &str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
@@ -28,7 +28,7 @@ pub fn env_with(extra_env: &[(&str, &str)]) -> Env {
 
 pub fn app_with<F>(
     extra_env: &[(&str, &str)],
-    provider: LensServiceProvider,
+    provider: ToolbarServiceProvider,
     configure_routing: F,
 ) -> Application
 where
@@ -44,7 +44,7 @@ where
 }
 
 pub async fn fetch_detail(app: &Application, id: &str) -> Value {
-    app.get(format!("/_lens/requests/{id}")).await.json()
+    app.get(format!("/_toolbar/requests/{id}")).await.json()
 }
 
 pub fn find_collector<'a>(detail: &'a Value, id: &str) -> &'a Value {

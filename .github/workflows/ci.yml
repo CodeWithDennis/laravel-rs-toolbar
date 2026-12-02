@@ -60,8 +60,8 @@ jobs:
 
       - name: JS Syntax & Biome
         run: |
-          node --check resources/assets/lens.js
-          npx --yes @biomejs/biome@2.6.9 check resources/assets/lens.js tests
+          node --check resources/assets/toolbar.js
+          npx --yes @biomejs/biome@2.6.9 check resources/assets/toolbar.js tests
 
       - name: JS Tests
         run: node --test tests/*.test.mjs

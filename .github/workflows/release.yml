@@ -42,7 +42,7 @@ jobs:
         run: |
           cargo test
           cargo test --features database-sqlite
-          node --check resources/assets/lens.js
+          node --check resources/assets/toolbar.js
           node --test tests/*.test.mjs
 
       - name: Authenticate with crates.io

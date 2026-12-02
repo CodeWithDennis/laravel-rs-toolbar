@@ -1,12 +1,12 @@
-// Regression tests for N+1 highlighting in the Queries panel of resources/assets/lens.js.
-// Run with `node --test tests/*.test.mjs` (no dependencies). lens.js is a browser IIFE, so it is booted
+// Regression tests for N+1 highlighting in the Queries panel of resources/assets/toolbar.js.
+// Run with `node --test tests/*.test.mjs` (no dependencies). toolbar.js is a browser IIFE, so it is booted
 // unmodified inside a `vm` context with just enough DOM stubs to render the panel.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 
-const SOURCE = readFileSync(new URL("../resources/assets/lens.js", import.meta.url), "utf8");
+const SOURCE = readFileSync(new URL("../resources/assets/toolbar.js", import.meta.url), "utf8");
 
 function stubElement(id = "") {
   const listeners = {};
@@ -45,7 +45,7 @@ function stubElement(id = "") {
   };
 }
 
-// Boots lens.js with the Queries tab open and the given captured requests ({ id, statements, truncated_count? }).
+// Boots toolbar.js with the Queries tab open and the given captured requests ({ id, statements, truncated_count? }).
 async function boot(requests) {
   const elements = {};
   const shadow = stubElement();
@@ -64,7 +64,7 @@ async function boot(requests) {
     headers: { get: () => null },
   });
   const fetch = async (url) => {
-    if (url === "/_lens/requests") {
+    if (url === "/_toolbar/requests") {
       return json({
         requests: requests.map((r) => ({
           id: r.id,
@@ -75,7 +75,7 @@ async function boot(requests) {
         })),
       });
     }
-    const r = requests.find((req) => url === `/_lens/requests/${encodeURIComponent(req.id)}`);
+    const r = requests.find((req) => url === `/_toolbar/requests/${encodeURIComponent(req.id)}`);
     return json({ id: r.id, collectors: [{ id: "queries", data: r }] });
   };
 
@@ -84,7 +84,7 @@ async function boot(requests) {
     fetch,
     localStorage: {
       getItem: (k) =>
-        ({ laravel_rust_lens_open: "true", laravel_rust_lens_tab: "queries" })[k] ?? null,
+        ({ laravel_rs_toolbar_open: "true", laravel_rs_toolbar_tab: "queries" })[k] ?? null,
       setItem() {},
     },
     document: {
@@ -282,20 +282,20 @@ test("statements without SQL are never grouped", async () => {
 });
 
 test("runs are in the DOM; toggling opens the card in place with a stable id", async () => {
-  const lens = await boot([{ id: "a", statements: repeat(POSTS, 3) }]);
-  const id = groupId(lens.panel.innerHTML);
+  const toolbar = await boot([{ id: "a", statements: repeat(POSTS, 3) }]);
+  const id = groupId(toolbar.panel.innerHTML);
   assert.match(id, /^[\w-]+:\d+$/, "a safe token, never raw SQL");
-  assert.equal(runs(lens.panel.innerHTML), 3, "always rendered so CSS can animate them");
+  assert.equal(runs(toolbar.panel.innerHTML), 3, "always rendered so CSS can animate them");
 
-  const head = await lens.click("toggle-group", { "data-group": id });
+  const head = await toolbar.click("toggle-group", { "data-group": id });
   assert.ok(head.card.classList.contains("open"), "the card (not the button) gets `open`");
   assert.equal(head.getAttribute("aria-expanded"), "true");
 
-  await lens.click("toggle-n1"); // any re-render keeps it open
-  assert.match(lens.qList.innerHTML, /class="q-group open"/);
-  assert.match(lens.qList.innerHTML, /aria-expanded="true"/);
+  await toolbar.click("toggle-n1"); // any re-render keeps it open
+  assert.match(toolbar.qList.innerHTML, /class="q-group open"/);
+  assert.match(toolbar.qList.innerHTML, /aria-expanded="true"/);
 
-  const closed = await lens.click("toggle-group", { "data-group": id });
+  const closed = await toolbar.click("toggle-group", { "data-group": id });
   assert.ok(!closed.card.classList.contains("open"));
   assert.equal(closed.getAttribute("aria-expanded"), "false");
   assert.ok(closed.focused, "focus moves back to the header on collapse");
@@ -308,14 +308,14 @@ test("group ids survive the HTML attribute round trip for awkward SQL and bindin
     })),
     ...repeat("select 1 where a = ? and b = ?", 2, () => ({ values: ["1", "2"] })),
   ];
-  const lens = await boot([{ id: "a", statements: awkward }]);
-  const ids = [...lens.panel.innerHTML.matchAll(/data-group="([^"]*)"/g)].map((m) => m[1]);
+  const toolbar = await boot([{ id: "a", statements: awkward }]);
+  const ids = [...toolbar.panel.innerHTML.matchAll(/data-group="([^"]*)"/g)].map((m) => m[1]);
   assert.equal(ids.length, 2);
   for (const id of ids) assert.match(id, /^[\w-]+:\d+$/);
 
-  for (const id of ids) await lens.click("toggle-group", { "data-group": id });
-  lens.setFilter(""); // re-render
-  assert.equal(count(lens.qList.innerHTML, /class="q-group( dup)? open"/g), 2, "both stay open");
+  for (const id of ids) await toolbar.click("toggle-group", { "data-group": id });
+  toolbar.setFilter(""); // re-render
+  assert.equal(count(toolbar.qList.innerHTML, /class="q-group( dup)? open"/g), 2, "both stay open");
 });
 
 test("filters shrink the listed runs but the tile and total still describe the whole group", async () => {
@@ -324,9 +324,9 @@ test("filters shrink the listed runs but the tile and total still describe the w
     q(POSTS, { values: ["2"], location: "b.rs:2" }),
     q(POSTS, { values: ["3"], location: "b.rs:2" }),
   ];
-  const lens = await boot([{ id: "a", statements }]);
-  lens.setFilter("b.rs");
-  const html = lens.qList.innerHTML;
+  const toolbar = await boot([{ id: "a", statements }]);
+  toolbar.setFilter("b.rs");
+  const html = toolbar.qList.innerHTML;
   assert.equal(runs(html), 2);
   assert.match(html, /<b>3×<\/b>/);
   assert.match(html, /Showing 2 of 3 runs/);
@@ -411,7 +411,7 @@ test("decorative parts are hidden from assistive tech, and there is one Copy but
 });
 
 test("toggle-n1 filters to N+1 cards and back", async () => {
-  const lens = await boot([
+  const toolbar = await boot([
     {
       id: "a",
       statements: [
@@ -421,14 +421,14 @@ test("toggle-n1 filters to N+1 cards and back", async () => {
       ],
     },
   ]);
-  const on = await lens.click("toggle-n1");
+  const on = await toolbar.click("toggle-n1");
   assert.equal(on.getAttribute("aria-pressed"), "true");
-  assert.equal(n1Cards(lens.qList.innerHTML), 1);
-  assert.equal(dupCards(lens.qList.innerHTML), 0);
-  assert.equal(plainRows(lens.qList.innerHTML), 0);
-  await lens.click("toggle-n1");
-  assert.equal(cards(lens.qList.innerHTML), 2);
-  assert.equal(plainRows(lens.qList.innerHTML), 1);
+  assert.equal(n1Cards(toolbar.qList.innerHTML), 1);
+  assert.equal(dupCards(toolbar.qList.innerHTML), 0);
+  assert.equal(plainRows(toolbar.qList.innerHTML), 0);
+  await toolbar.click("toggle-n1");
+  assert.equal(cards(toolbar.qList.innerHTML), 2);
+  assert.equal(plainRows(toolbar.qList.innerHTML), 1);
 });
 
 test("toggle-dups keeps only exact repeats, and combines with the N+1 filter", async () => {
@@ -437,22 +437,22 @@ test("toggle-dups keeps only exact repeats, and combines with the N+1 filter", a
     ...repeat(POSTS, 3),
     ...repeat("select 2", 3, () => ({ values: ["z"] })),
   ];
-  const lens = await boot([{ id: "a", statements }]);
-  await lens.click("toggle-dups");
-  assert.equal(dupCards(lens.qList.innerHTML), 1);
-  assert.equal(n1Cards(lens.qList.innerHTML), 0);
-  assert.equal(plainRows(lens.qList.innerHTML), 0);
-  await lens.click("toggle-n1");
-  assert.match(lens.qList.innerHTML, /No queries match/, "no run is both");
+  const toolbar = await boot([{ id: "a", statements }]);
+  await toolbar.click("toggle-dups");
+  assert.equal(dupCards(toolbar.qList.innerHTML), 1);
+  assert.equal(n1Cards(toolbar.qList.innerHTML), 0);
+  assert.equal(plainRows(toolbar.qList.innerHTML), 0);
+  await toolbar.click("toggle-n1");
+  assert.match(toolbar.qList.innerHTML, /No queries match/, "no run is both");
 });
 
 test("an active N+1 filter does not hide everything on a request without N+1", async () => {
   const clean = { id: "b", statements: [q("select 1"), q("select 2")] };
-  const lens = await boot([{ id: "a", statements: repeat(POSTS, 3) }, clean]);
-  await lens.click("toggle-n1");
-  await lens.select("b");
-  assert.equal(plainRows(lens.panel.innerHTML), 2);
-  assert.doesNotMatch(lens.panel.innerHTML, /toggle-n1/);
+  const toolbar = await boot([{ id: "a", statements: repeat(POSTS, 3) }, clean]);
+  await toolbar.click("toggle-n1");
+  await toolbar.select("b");
+  assert.equal(plainRows(toolbar.panel.innerHTML), 2);
+  assert.doesNotMatch(toolbar.panel.innerHTML, /toggle-n1/);
 });
 
 test("the group id stays the same when a filter hides the group's first run", async () => {
@@ -461,58 +461,58 @@ test("the group id stays the same when a filter hides the group's first run", as
     q(POSTS, { values: ["2"], location: "b.rs:2" }),
     q(POSTS, { values: ["3"], location: "b.rs:2" }),
   ];
-  const lens = await boot([{ id: "a", statements }]);
-  const before = groupId(lens.panel.innerHTML);
-  lens.setFilter("b.rs");
-  assert.equal(groupId(lens.qList.innerHTML), before);
+  const toolbar = await boot([{ id: "a", statements }]);
+  const before = groupId(toolbar.panel.innerHTML);
+  toolbar.setFilter("b.rs");
+  assert.equal(groupId(toolbar.qList.innerHTML), before);
 });
 
 test("open state belongs to its request: another request's card starts closed", async () => {
-  const lens = await boot([
+  const toolbar = await boot([
     { id: "a", statements: repeat(POSTS, 3) },
     { id: "b", statements: repeat(POSTS, 3) },
   ]);
-  await lens.select("a");
-  const idA = groupId(lens.panel.innerHTML);
-  await lens.click("toggle-group", { "data-group": idA });
-  await lens.select("b");
-  assert.notEqual(groupId(lens.panel.innerHTML), idA);
-  assert.doesNotMatch(lens.panel.innerHTML, /class="q-group open"/);
-  await lens.select("a");
+  await toolbar.select("a");
+  const idA = groupId(toolbar.panel.innerHTML);
+  await toolbar.click("toggle-group", { "data-group": idA });
+  await toolbar.select("b");
+  assert.notEqual(groupId(toolbar.panel.innerHTML), idA);
+  assert.doesNotMatch(toolbar.panel.innerHTML, /class="q-group open"/);
+  await toolbar.select("a");
   assert.match(
-    lens.panel.innerHTML,
+    toolbar.panel.innerHTML,
     /class="q-group open"/,
     "and it is still open when you come back",
   );
 });
 
 test("collapsing makes the runs inert at once; opening makes them reachable again", async () => {
-  const lens = await boot([{ id: "a", statements: repeat(POSTS, 3) }]);
-  const id = groupId(lens.panel.innerHTML);
-  const opened = await lens.click("toggle-group", { "data-group": id });
+  const toolbar = await boot([{ id: "a", statements: repeat(POSTS, 3) }]);
+  const id = groupId(toolbar.panel.innerHTML);
+  const opened = await toolbar.click("toggle-group", { "data-group": id });
   assert.equal(opened.runsEl.inert, false);
-  const closed = await lens.click("toggle-group", { "data-group": id });
+  const closed = await toolbar.click("toggle-group", { "data-group": id });
   assert.equal(closed.runsEl.inert, true);
 });
 
 test("filter button state survives a full re-render", async () => {
-  const lens = await boot([
+  const toolbar = await boot([
     { id: "a", statements: repeat(POSTS, 3) },
     { id: "b", statements: repeat(POSTS, 3) },
   ]);
-  await lens.click("toggle-n1");
-  await lens.select("b");
-  assert.match(lens.panel.innerHTML, /data-action="toggle-n1" aria-pressed="true"/);
+  await toolbar.click("toggle-n1");
+  await toolbar.select("b");
+  assert.match(toolbar.panel.innerHTML, /data-action="toggle-n1" aria-pressed="true"/);
 });
 
 test("the duplicates filter is ignored on a request without duplicates", async () => {
-  const lens = await boot([
+  const toolbar = await boot([
     { id: "a", statements: repeat("select 2", 2, () => ({ values: ["z"] })) },
     { id: "b", statements: [q("select 1"), q("select 3")] },
   ]);
-  await lens.click("toggle-dups");
-  await lens.select("b");
-  assert.equal(plainRows(lens.panel.innerHTML), 2);
+  await toolbar.click("toggle-dups");
+  await toolbar.select("b");
+  assert.equal(plainRows(toolbar.panel.innerHTML), 2);
 });
 
 test("the copy button of a group copies its first run, and the footer says how many are listed", async () => {
@@ -520,12 +520,16 @@ test("the copy button of a group copies its first run, and the footer says how m
     q("select 1"),
     ...repeat(POSTS, 3, (i) => ({ values: [i], location: `f${i}.rs:1` })),
   ];
-  const lens = await boot([{ id: "a", statements }]);
-  lens.setFilter("f2.rs");
-  assert.match(lens.qList.innerHTML, /Showing 1 of 3 runs/);
-  assert.match(lens.qList.innerHTML, /data-copy-idx="3"/, "the only listed run");
-  lens.setFilter("");
-  assert.match(lens.qList.innerHTML, /data-copy-idx="1"[^>]*>Copy<\/button><\/div>/, "first run");
+  const toolbar = await boot([{ id: "a", statements }]);
+  toolbar.setFilter("f2.rs");
+  assert.match(toolbar.qList.innerHTML, /Showing 1 of 3 runs/);
+  assert.match(toolbar.qList.innerHTML, /data-copy-idx="3"/, "the only listed run");
+  toolbar.setFilter("");
+  assert.match(
+    toolbar.qList.innerHTML,
+    /data-copy-idx="1"[^>]*>Copy<\/button><\/div>/,
+    "first run",
+  );
 });
 
 test("runs inside a transaction say so; the truncation marker carries into the 'showing' note", async () => {
@@ -535,10 +539,10 @@ test("runs inside a transaction say so; the truncation marker carries into the '
       joined_transaction: i === 1,
     }),
   );
-  const lens = await boot([{ id: "a", statements, truncated_count: 4 }]);
-  assert.equal(count(lens.panel.innerHTML, />in transaction</g), 1);
-  lens.setFilter("f0.rs");
-  assert.match(lens.qList.innerHTML, /Showing 1 of ≥3 runs/);
+  const toolbar = await boot([{ id: "a", statements, truncated_count: 4 }]);
+  assert.equal(count(toolbar.panel.innerHTML, />in transaction</g), 1);
+  toolbar.setFilter("f0.rs");
+  assert.match(toolbar.qList.innerHTML, /Showing 1 of ≥3 runs/);
 });
 
 test("the tooltip pluralises", async () => {
@@ -546,25 +550,25 @@ test("the tooltip pluralises", async () => {
     { id: "a", statements: repeat("select 1", 2, () => ({ values: ["x"] })) },
   ]);
   assert.match(panel.innerHTML, /title="Show or hide 2 runs"/);
-  const lens = await boot([
+  const toolbar = await boot([
     { id: "a", statements: repeat(POSTS, 3, (i) => ({ values: [i], location: `f${i}.rs:1` })) },
   ]);
-  lens.setFilter("f0.rs");
-  assert.match(lens.qList.innerHTML, /title="Show or hide 1 run"/);
+  toolbar.setFilter("f0.rs");
+  assert.match(toolbar.qList.innerHTML, /title="Show or hide 1 run"/);
 });
 
 test("collapsing a card whose header is pinned to the panel top keeps that header in view", async () => {
-  const lens = await boot([{ id: "a", statements: repeat(POSTS, 3) }]);
-  const id = groupId(lens.panel.innerHTML);
-  await lens.click("toggle-group", { "data-group": id });
+  const toolbar = await boot([{ id: "a", statements: repeat(POSTS, 3) }]);
+  const id = groupId(toolbar.panel.innerHTML);
+  await toolbar.click("toggle-group", { "data-group": id });
 
-  const inView = await lens.click("toggle-group", { "data-group": id }, { rectTop: 300 });
+  const inView = await toolbar.click("toggle-group", { "data-group": id }, { rectTop: 300 });
   assert.equal(inView.scrolledTo, undefined, "header inside the panel: leave the scroll alone");
 
-  await lens.click("toggle-group", { "data-group": id });
-  const pinned = await lens.click("toggle-group", { "data-group": id }, { rectTop: 280 });
+  await toolbar.click("toggle-group", { "data-group": id });
+  const pinned = await toolbar.click("toggle-group", { "data-group": id }, { rectTop: 280 });
   assert.equal(pinned.scrolledTo?.block, "start", "pinned header is put back at the top at once");
 
-  const opening = await lens.click("toggle-group", { "data-group": id }, { rectTop: 280 });
+  const opening = await toolbar.click("toggle-group", { "data-group": id }, { rectTop: 280 });
   assert.equal(opening.scrolledTo, undefined, "opening never scrolls");
 });

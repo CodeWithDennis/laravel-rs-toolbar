@@ -4,13 +4,13 @@ import vm from "node:vm";
 import {
   createMiniDocument,
   flushMicrotasks,
-  LENS_JS_PATH,
-  LENS_JS_SOURCE,
   MiniElement,
   MiniNode,
+  TOOLBAR_JS_PATH,
+  TOOLBAR_JS_SOURCE,
 } from "./helpers/mini_dom.mjs";
 
-function createLensHarness({
+function createToolbarHarness({
   summaries = [],
   details = {},
   initialOpen = true,
@@ -18,9 +18,9 @@ function createLensHarness({
   clipboardShouldFail = false,
 } = {}) {
   const storageMap = new Map([
-    ["laravel_rust_lens_open", String(initialOpen)],
-    ["laravel_rust_lens_tab", initialTab],
-    ["laravel_rust_lens_minimized", "false"],
+    ["laravel_rs_toolbar_open", String(initialOpen)],
+    ["laravel_rs_toolbar_tab", initialTab],
+    ["laravel_rs_toolbar_minimized", "false"],
   ]);
 
   const copied = [];
@@ -32,21 +32,21 @@ function createLensHarness({
   const doc = createMiniDocument();
 
   const scriptEl = new MiniElement("script", doc);
-  scriptEl.setAttribute("data-endpoint", "/__lens");
+  scriptEl.setAttribute("data-endpoint", "/__toolbar");
   doc.currentScript = scriptEl;
 
   const mockFetch = async (url, init = {}) => {
     const method = (init.method || "GET").toUpperCase();
-    if (method === "DELETE" && url === "/__lens/requests") {
-      if (init.headers?.["X-Lens"] !== "1") {
+    if (method === "DELETE" && url === "/__toolbar/requests") {
+      if (init.headers?.["X-Toolbar"] !== "1") {
         return { ok: false, status: 403 };
       }
       clearedCalls.push(url);
       // Matches real src/routes.rs StatusCode::NO_CONTENT (empty body)
       return { ok: true, status: 204 };
     }
-    if (url.startsWith("/__lens/requests/")) {
-      const id = decodeURIComponent(url.slice("/__lens/requests/".length));
+    if (url.startsWith("/__toolbar/requests/")) {
+      const id = decodeURIComponent(url.slice("/__toolbar/requests/".length));
       const payload = details[id];
       if (!payload) {
         return {
@@ -65,7 +65,7 @@ function createLensHarness({
         },
       };
     }
-    if (url.startsWith("/__lens/requests")) {
+    if (url.startsWith("/__toolbar/requests")) {
       return {
         ok: true,
         status: 200,
@@ -154,10 +154,10 @@ function createLensHarness({
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
 
-  vm.runInNewContext(LENS_JS_SOURCE, sandbox, { filename: LENS_JS_PATH });
+  vm.runInNewContext(TOOLBAR_JS_SOURCE, sandbox, { filename: TOOLBAR_JS_PATH });
 
-  const host = doc.documentElement.children.find((c) => c.id === "laravel-rust-lens");
-  assert.ok(host, "Lens root host should mount into document.documentElement");
+  const host = doc.documentElement.children.find((c) => c.id === "laravel-rs-toolbar");
+  assert.ok(host, "Toolbar root host should mount into document.documentElement");
   const shadow = host.shadowRoot;
   const panel = shadow.getElementById("panel");
 
@@ -342,7 +342,7 @@ test("renders waterfall timeline from exact Rust schema with CSP compliance, bad
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [makeSummary("req-1", { duration_ms: 100, query_count: 2, total_query_ms: 61 })],
     details: { "req-1": detail },
   });
@@ -541,7 +541,7 @@ test("supports filtering/sorting focus restoration, View in Queries past 500 row
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-big", { duration_ms: 200, query_count: 520, total_query_ms: 140 }),
     ],
@@ -715,7 +715,7 @@ test("handles overshooting siblings and parallel inner queries in span self-time
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-complex", {
         method: "POST",
@@ -824,7 +824,7 @@ test("synthesizes fallback events (including legacy array messages) and escapes 
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [makeSummary("req-legacy", { duration_ms: 50, query_count: 2 })],
     details: { "req-legacy": detail },
   });
@@ -876,7 +876,7 @@ test("handles empty events:[], NaN/zero duration, >500 cap, overview coalescing 
     ],
   };
 
-  const hEmpty = createLensHarness({
+  const hEmpty = createToolbarHarness({
     summaries: [makeSummary("req-empty", { duration_ms: 0, query_count: 0, total_query_ms: 0 })],
     details: { "req-empty": emptyEventsDetail },
   });
@@ -941,7 +941,7 @@ test("handles empty events:[], NaN/zero duration, >500 cap, overview coalescing 
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [makeSummary("req-zero", { duration_ms: 0, query_count: 400, total_query_ms: 0 })],
     details: { "req-zero": zeroDetail },
   });
@@ -962,7 +962,7 @@ test("handles empty events:[], NaN/zero duration, >500 cap, overview coalescing 
   assert.equal(h.panel.querySelectorAll('button[data-action="tl-toggle"]').length, 500);
   assert.match(h.panel.textContent, /Showing first 500 of 530 timeline events/);
 
-  // Clear action sends X-Lens: 1, handles 204 No Content, and resets UI state cleanly
+  // Clear action sends X-Toolbar: 1, handles 204 No Content, and resets UI state cleanly
   h.shadow.querySelector('[data-action="clear"]').click();
   await flushMicrotasks();
   assert.equal(h.clearedCalls.length, 1);
@@ -1058,7 +1058,7 @@ test("omits colliding inline duration on wide bars, preserves filter across swit
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-a", { path: "/a", duration_ms: 100, query_count: 1, total_query_ms: 80 }),
       makeSummary("req-b", { path: "/b", duration_ms: 20, query_count: 1, total_query_ms: 5 }),

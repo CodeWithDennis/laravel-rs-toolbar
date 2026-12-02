@@ -22,7 +22,7 @@ use crate::collector::{
     AuthCollector, Badge, BadgeTone, CollectContext, CollectorOutput, DynCollector, RequestSnapshot,
 };
 use crate::config::{extract_url_host, strip_port};
-use crate::logging::LensLogLayer;
+use crate::logging::ToolbarLogLayer;
 use crate::persistence::DiskPersistence;
 use crate::redact::scrub_secret_text;
 
@@ -30,9 +30,9 @@ pub use self::scope::RequestScope;
 pub(crate) use self::scope::{ActiveRequestGuard, RequestData, active_scope, run_in_scope};
 pub use self::types::{
     CacheOperation, CapturedBinding, CapturedCacheEvent, CapturedException, CapturedHttpCall,
-    CapturedMail, CapturedQuery, CapturedView, CollectorBadgeSummary, LensMessage, LensMeta,
-    MailKind, MessageLevel, RequestProfile, RequestSummary, RequestSummaryItem, RouteEntry,
-    TimelineSpan, TracingSpan,
+    CapturedMail, CapturedQuery, CapturedView, CollectorBadgeSummary, MailKind, MessageLevel,
+    RequestProfile, RequestSummary, RequestSummaryItem, RouteEntry, TimelineSpan, ToolbarMessage,
+    ToolbarMeta, TracingSpan,
 };
 pub(crate) use self::types::{
     MAX_STRING_BYTES, MessageMetadata, TRUNCATED_SUFFIX, cap_string, duration_from_ms, now_ms,
@@ -43,7 +43,7 @@ const REDIRECT_TTL: Duration = Duration::from_secs(15);
 const MAX_PENDING_REDIRECTS: usize = 16;
 const MAX_OBSERVED_ROUTES: usize = 500;
 
-/// Authorization predicate controlling access to Lens JSON endpoints.
+/// Authorization predicate controlling access to Toolbar JSON endpoints.
 pub type Authorizer = Arc<dyn Fn(&Request) -> bool + Send + Sync>;
 
 fn generate_nonce() -> u64 {
@@ -117,7 +117,7 @@ struct PendingRedirect {
 }
 
 /// In-memory ring buffer storing completed request profiles and registered collectors.
-pub struct LensStore {
+pub struct ToolbarStore {
     nonce: u64,
     started_at: Instant,
     options: StoreOptions,
@@ -132,9 +132,9 @@ pub struct LensStore {
     pending_redirects: Mutex<VecDeque<PendingRedirect>>,
 }
 
-impl fmt::Debug for LensStore {
+impl fmt::Debug for ToolbarStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LensStore")
+        f.debug_struct("ToolbarStore")
             .field("max_requests", &self.options.max_requests)
             .field(
                 "max_entries_per_request",
@@ -160,7 +160,7 @@ fn rehydrate_queries(profile: &RequestProfile) -> Vec<CapturedQuery> {
         .unwrap_or_default()
 }
 
-impl LensStore {
+impl ToolbarStore {
     pub(crate) fn new(
         options: StoreOptions,
         collectors: Vec<Arc<dyn DynCollector>>,
@@ -221,7 +221,7 @@ impl LensStore {
                 tracing::warn!(
                     collector = %collector.id(),
                     panic = panic_message(&*payload),
-                    "lens collector panicked in on_request"
+                    "toolbar collector panicked in on_request"
                 );
             }
         }
@@ -236,7 +236,7 @@ impl LensStore {
                 tracing::warn!(
                     collector = %collector.id(),
                     panic = panic_message(&*payload),
-                    "lens collector panicked in on_response"
+                    "toolbar collector panicked in on_response"
                 );
             }
         }
@@ -253,15 +253,15 @@ impl LensStore {
         }
     }
 
-    /// Returns a [`LensLogLayer`] scoped to requests profiled by this store.
+    /// Returns a [`ToolbarLogLayer`] scoped to requests profiled by this store.
     ///
     /// Useful when installing a custom `tracing` subscriber outside [`laravel::Application::run`].
     #[must_use]
-    pub fn log_layer(&self) -> LensLogLayer {
-        LensLogLayer::for_store(self).with_capture_spans(self.options.capture_spans)
+    pub fn log_layer(&self) -> ToolbarLogLayer {
+        ToolbarLogLayer::for_store(self).with_capture_spans(self.options.capture_spans)
     }
 
-    /// Returns whether `request` is permitted to access Lens endpoints.
+    /// Returns whether `request` is permitted to access Toolbar endpoints.
     pub fn is_authorized(&self, request: &Request) -> bool {
         (self.authorizer)(request)
     }
@@ -440,9 +440,9 @@ impl LensStore {
         read_lock(&self.observed_routes).clone()
     }
 
-    /// Returns runtime metadata about this Lens store and the host application.
-    pub fn meta(&self) -> LensMeta {
-        LensMeta {
+    /// Returns runtime metadata about this Toolbar store and the host application.
+    pub fn meta(&self) -> ToolbarMeta {
+        ToolbarMeta {
             slow_query_ms: f64::from_bits(self.slow_query_ms.load(Ordering::Relaxed)),
             editor: self.options.editor.clone(),
             editor_base_path: self.options.editor_base_path.clone(),
@@ -450,7 +450,7 @@ impl LensStore {
             app_env: self.options.app_env.clone(),
             app_debug: self.options.app_debug,
             laravel_version: laravel::VERSION,
-            lens_version: env!("CARGO_PKG_VERSION"),
+            toolbar_version: env!("CARGO_PKG_VERSION"),
             active_requests: self.active_count(),
             memory_rss_bytes: current_rss_bytes(),
             uptime_secs: self.started_at.elapsed().as_secs(),
@@ -492,7 +492,7 @@ impl LensStore {
                         tracing::warn!(
                             collector = %col_id,
                             panic = msg,
-                            "lens collector panicked in badge/collect"
+                            "toolbar collector panicked in badge/collect"
                         );
                         CollectorOutput {
                             id: col_id,
@@ -749,7 +749,7 @@ mod tests {
 
     #[test]
     fn tracks_redirect_chains_and_normalizes_locations() {
-        let store = LensStore::new(
+        let store = ToolbarStore::new(
             StoreOptions::default(),
             Vec::new(),
             default_authorizer(None, false),
@@ -838,7 +838,7 @@ mod tests {
         );
         assert_eq!(parse_proc_status_rss_bytes("invalid"), None);
 
-        let store = LensStore::new(
+        let store = ToolbarStore::new(
             StoreOptions {
                 slow_query_ms: 25.0,
                 editor: Some("cursor".to_owned()),
@@ -859,7 +859,7 @@ mod tests {
         assert_eq!(meta.app_env, "local");
         assert!(meta.app_debug);
         assert_eq!(meta.laravel_version, laravel::VERSION);
-        assert_eq!(meta.lens_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(meta.toolbar_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(meta.active_requests, 0);
     }
 

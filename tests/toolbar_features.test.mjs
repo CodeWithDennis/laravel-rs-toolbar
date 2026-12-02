@@ -1,4 +1,4 @@
-// Comprehensive frontend regression tests for new Lens features in resources/assets/lens.js:
+// Comprehensive frontend regression tests for Toolbar features in resources/assets/toolbar.js:
 // SQL highlighting/pretty-print/slow filter/Copy SQL+, inline EXPLAIN drawer, clickable IDE links,
 // all 8 new collectors + XSS escaping, upgraded route/request/timeline panels, toolbar pills,
 // history filter, Copy AI report, and JSON export.
@@ -10,13 +10,13 @@ import {
   createDeferred,
   createMiniDocument,
   flushMicrotasks,
-  LENS_JS_PATH,
-  LENS_JS_SOURCE,
   MiniElement,
   MiniNode,
+  TOOLBAR_JS_PATH,
+  TOOLBAR_JS_SOURCE,
 } from "./helpers/mini_dom.mjs";
 
-function createLensHarness({
+function createToolbarHarness({
   summaries = [],
   details = {},
   meta = null,
@@ -26,7 +26,7 @@ function createLensHarness({
   detailHandler = null,
   clearHandler = null,
   extraFetchHandler = null,
-  endpoint = "/_lens",
+  endpoint = "/_toolbar",
   styleNonce = "",
   disableAdoptedStyleSheets = false,
   initialOpen = true,
@@ -36,9 +36,9 @@ function createLensHarness({
   enableBlobDownload = false,
 } = {}) {
   const storageMap = new Map([
-    ["laravel_rust_lens_open", String(initialOpen)],
-    ["laravel_rust_lens_tab", initialTab],
-    ["laravel_rust_lens_minimized", "false"],
+    ["laravel_rs_toolbar_open", String(initialOpen)],
+    ["laravel_rs_toolbar_tab", initialTab],
+    ["laravel_rs_toolbar_minimized", "false"],
     ...Object.entries(initialStorage),
   ]);
 
@@ -65,13 +65,13 @@ function createLensHarness({
   }
   doc.currentScript = scriptEl;
 
-  const trimmedEndpoint = String(endpoint || "/_lens").replace(/\/+$/, "");
+  const trimmedEndpoint = String(endpoint || "/_toolbar").replace(/\/+$/, "");
   const apiBase =
     /^\/[A-Za-z0-9._/-]*$/.test(trimmedEndpoint) &&
     !trimmedEndpoint.startsWith("//") &&
     !trimmedEndpoint.includes("/..")
       ? trimmedEndpoint
-      : "/_lens";
+      : "/_toolbar";
 
   const mockFetch = async (url, init = {}) => {
     const method = (init.method || "GET").toUpperCase();
@@ -172,7 +172,7 @@ function createLensHarness({
   const CustomURL = enableBlobDownload
     ? Object.assign(class extends URL {}, {
         createObjectURL(blob) {
-          const url = `blob:lens/${createdBlobs.length + 1}`;
+          const url = `blob:toolbar/${createdBlobs.length + 1}`;
           createdBlobs.push({ url, blob });
           return url;
         },
@@ -253,10 +253,10 @@ function createLensHarness({
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
 
-  vm.runInNewContext(LENS_JS_SOURCE, sandbox, { filename: LENS_JS_PATH });
+  vm.runInNewContext(TOOLBAR_JS_SOURCE, sandbox, { filename: TOOLBAR_JS_PATH });
 
-  const host = doc.documentElement.children.find((c) => c.id === "laravel-rust-lens");
-  assert.ok(host, "Lens root host should mount into document.documentElement");
+  const host = doc.documentElement.children.find((c) => c.id === "laravel-rs-toolbar");
+  assert.ok(host, "Toolbar root host should mount into document.documentElement");
   const shadow = host.shadowRoot;
   const panel = shadow.getElementById("panel");
 
@@ -365,7 +365,7 @@ test("SQL syntax highlighting colors keywords, strings, numbers, comments, and p
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary(
         "req-hl",
@@ -447,7 +447,7 @@ test("SQL Pretty toggle reformats clauses onto multiple lines and persists prefe
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-pretty", [
         { id: "queries", label: "Queries", badge: { count: 1, tone: "default" } },
@@ -466,7 +466,7 @@ test("SQL Pretty toggle reformats clauses onto multiple lines and persists prefe
   prettyBtn.click();
   assert.equal(prettyBtn.getAttribute("aria-pressed"), "true");
   assert.equal(prettyBtn.classList.contains("active"), true);
-  assert.equal(h.storageMap.get("laravel_rust_lens_sql_pretty"), "true");
+  assert.equal(h.storageMap.get("laravel_rs_toolbar_sql_pretty"), "true");
 
   const formatted = h.panel.querySelector(".q-sql").textContent;
   assert.match(formatted, /^SELECT u\.id, u\.name\nFROM users u\n {2}LEFT JOIN posts p/);
@@ -478,11 +478,11 @@ test("SQL Pretty toggle reformats clauses onto multiple lines and persists prefe
   // Toggling off restores single-line SQL and persists "false"
   prettyBtn.click();
   assert.equal(prettyBtn.getAttribute("aria-pressed"), "false");
-  assert.equal(h.storageMap.get("laravel_rust_lens_sql_pretty"), "false");
+  assert.equal(h.storageMap.get("laravel_rs_toolbar_sql_pretty"), "false");
   assert.equal(h.panel.querySelector(".q-sql").textContent.includes("\n"), false);
 
   // Fresh boot respects persisted pretty-print preference
-  const h2 = createLensHarness({
+  const h2 = createToolbarHarness({
     summaries: [
       makeSummary("req-pretty", [
         { id: "queries", label: "Queries", badge: { count: 1, tone: "default" } },
@@ -490,7 +490,7 @@ test("SQL Pretty toggle reformats clauses onto multiple lines and persists prefe
     ],
     details: { "req-pretty": detail },
     initialTab: "queries",
-    initialStorage: { laravel_rust_lens_sql_pretty: "true" },
+    initialStorage: { laravel_rs_toolbar_sql_pretty: "true" },
   });
   await flushMicrotasks();
   assert.equal(
@@ -542,7 +542,7 @@ test("Slow query filter uses meta.slow_query_ms threshold and filters #q-list", 
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-slow", [
         { id: "queries", label: "Queries", badge: { count: 3, tone: "warning" } },
@@ -625,7 +625,7 @@ test("Copy SQL+ interpolates ? and $1 bindings with SQL quote escaping, Option/b
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-copy-sql", [
         { id: "queries", label: "Queries", badge: { count: 3, tone: "default" } },
@@ -672,7 +672,7 @@ test("Copy SQL+ interpolates ? and $1 bindings with SQL quote escaping, Option/b
 // 2. Inline SQL EXPLAIN drawer
 // ---------------------------------------------------------------------------
 
-test("Inline EXPLAIN drawer posts with X-Lens header, renders warnings/rows/note, toggles, closes, and handles errors", async () => {
+test("Inline EXPLAIN drawer posts with X-Toolbar header, renders warnings/rows/note, toggles, closes, and handles errors", async () => {
   let resolveExplain;
   const explainResponses = [
     () =>
@@ -737,7 +737,7 @@ test("Inline EXPLAIN drawer posts with X-Lens header, renders warnings/rows/note
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-exp", [
         { id: "queries", label: "Queries", badge: { count: 4, tone: "default" } },
@@ -760,10 +760,10 @@ test("Inline EXPLAIN drawer posts with X-Lens header, renders warnings/rows/note
   explainBtns[0].click();
   assert.match(h.panel.textContent, /Running EXPLAIN…/);
 
-  const explainCall = h.fetchCalls.find((c) => c.url === "/_lens/explain");
+  const explainCall = h.fetchCalls.find((c) => c.url === "/_toolbar/explain");
   assert.ok(explainCall);
   assert.equal(explainCall.method, "POST");
-  assert.equal(explainCall.headers["X-Lens"], "1");
+  assert.equal(explainCall.headers["X-Toolbar"], "1");
   assert.deepEqual(JSON.parse(explainCall.body), { request_id: "req-exp", query_index: 0 });
 
   // Resolve EXPLAIN response with SCAN warning + indexed row + null cell + note + XSS attempt
@@ -802,12 +802,12 @@ test("Inline EXPLAIN drawer posts with X-Lens header, renders warnings/rows/note
   assert.equal(bodyRows[1].classList.contains("explain-row-warn"), false);
 
   // Clicking Explain again toggles the cached drawer hidden -> visible without another POST
-  const postsBefore = h.fetchCalls.filter((c) => c.url === "/_lens/explain").length;
+  const postsBefore = h.fetchCalls.filter((c) => c.url === "/_toolbar/explain").length;
   h.panel.querySelector('[data-action="explain-query"][data-q-idx="0"]').click();
   assert.equal(h.panel.querySelector(".explain-box"), null);
   h.panel.querySelector('[data-action="explain-query"][data-q-idx="0"]').click();
   assert.ok(h.panel.querySelector(".explain-box"));
-  assert.equal(h.fetchCalls.filter((c) => c.url === "/_lens/explain").length, postsBefore);
+  assert.equal(h.fetchCalls.filter((c) => c.url === "/_toolbar/explain").length, postsBefore);
 
   // Clicking close-explain removes the drawer
   h.panel.querySelector('[data-action="close-explain"]').click();
@@ -848,7 +848,7 @@ test("Inline EXPLAIN hides button when meta.explain_enabled === false or for DEL
   };
 
   // Enabled: only the plain SELECT gets an Explain button (DELETE and WITH...DELETE do not)
-  const hOn = createLensHarness({
+  const hOn = createToolbarHarness({
     summaries: [
       makeSummary("req-exp-off", [
         { id: "queries", label: "Queries", badge: { count: 3, tone: "default" } },
@@ -862,7 +862,7 @@ test("Inline EXPLAIN hides button when meta.explain_enabled === false or for DEL
   assert.equal(hOn.panel.querySelectorAll('[data-action="explain-query"]').length, 1);
 
   // Disabled: zero Explain buttons
-  const hOff = createLensHarness({
+  const hOff = createToolbarHarness({
     summaries: [
       makeSummary("req-exp-off", [
         { id: "queries", label: "Queries", badge: { count: 3, tone: "default" } },
@@ -907,7 +907,7 @@ test("Clickable IDE links build safe hrefs for all editors and custom templates,
         },
       ],
     };
-    const h = createLensHarness({
+    const h = createToolbarHarness({
       summaries: [
         makeSummary("req-loc", [
           { id: "queries", label: "Queries", badge: { count: 1, tone: "default" } },
@@ -1108,7 +1108,7 @@ test("Exceptions collector renders status, type, message, IDE link, and cause ch
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-exc", [
         { id: "exceptions", label: "Exceptions", badge: { count: 1, tone: "danger" } },
@@ -1168,7 +1168,7 @@ test("Views collector renders Inertia page sections (XHR vs Initial HTML) and Mi
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-views", [
         { id: "views", label: "Views", badge: { count: 2, tone: "info" } },
@@ -1199,7 +1199,7 @@ test("Views collector renders Inertia page sections (XHR vs Initial HTML) and Mi
   const initialDetail = structuredClone(detail);
   initialDetail.id = "req-views-html";
   initialDetail.collectors[0].data.is_inertia_xhr = false;
-  const hHtml = createLensHarness({
+  const hHtml = createToolbarHarness({
     summaries: [makeSummary("req-views-html", [{ id: "views", label: "Views" }])],
     details: { "req-views-html": initialDetail },
     initialTab: "views",
@@ -1258,7 +1258,7 @@ test("Cache collector renders hit rate, operation summary, and live filter-cache
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-cache", [
         { id: "cache", label: "Cache", badge: { count: 4, tone: "info" } },
@@ -1329,7 +1329,7 @@ test("HTTP Client collector renders method, status/ERR badge, URL, duration, and
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-http", [
         { id: "http_client", label: "HTTP", badge: { count: 2, tone: "danger" } },
@@ -1377,7 +1377,7 @@ test("Session collector renders session ID, Validation Errors, Flash Data, Old I
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [makeSummary("req-sess", [{ id: "session", label: "Session" }])],
     details: { "req-sess": detail },
     initialTab: "session",
@@ -1421,7 +1421,7 @@ test("Auth collector renders Authenticated user attributes and Guest state", asy
     ],
   };
 
-  const hAuth = createLensHarness({
+  const hAuth = createToolbarHarness({
     summaries: [makeSummary("req-auth", [{ id: "auth", label: "Auth" }])],
     details: { "req-auth": authDetail },
     initialTab: "auth",
@@ -1447,7 +1447,7 @@ test("Auth collector renders Authenticated user attributes and Guest state", asy
     ],
   };
 
-  const hGuest = createLensHarness({
+  const hGuest = createToolbarHarness({
     summaries: [makeSummary("req-guest", [{ id: "auth", label: "Auth" }])],
     details: { "req-guest": guestDetail },
     initialTab: "auth",
@@ -1498,7 +1498,7 @@ test("Mail collector renders MAIL vs SMS badges, addresses, attachments, and esc
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-mail", [{ id: "mail", label: "Mail", badge: { count: 2, tone: "info" } }]),
     ],
@@ -1552,7 +1552,7 @@ test("Context collector renders key/value table including nested JSON values", a
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-ctx", [
         { id: "context", label: "Context", badge: { count: 3, tone: "default" } },
@@ -1680,7 +1680,7 @@ test("All 8 new collector renderers HTML-escape <script> and <img onerror> paylo
       duration_ms: 5,
       collectors: [{ id, label: id, data }],
     };
-    const h = createLensHarness({
+    const h = createToolbarHarness({
       summaries: [
         makeSummary(detail.id, [{ id, label: id, badge: { count: 1, tone: "default" } }]),
       ],
@@ -1748,7 +1748,7 @@ test("Route renderer shows domain, middleware badges, and Browse All Routes with
     },
   ];
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [makeSummary("req-route", [{ id: "route", label: "Route" }])],
     details: { "req-route": detail },
     routes: registeredRoutes,
@@ -1761,11 +1761,11 @@ test("Route renderer shows domain, middleware badges, and Browse All Routes with
   const mwBadges = h.panel.querySelectorAll(".chip-list .badge").map((b) => b.textContent);
   assert.deepEqual(mwBadges, ["auth", "can:manage-users"]);
 
-  // Click Browse All Routes -> fetches GET /_lens/routes and renders table
+  // Click Browse All Routes -> fetches GET /_toolbar/routes and renders table
   h.panel.querySelector('[data-action="toggle-all-routes"]').click();
   await flushMicrotasks();
 
-  assert.ok(h.fetchCalls.some((c) => c.method === "GET" && c.url === "/_lens/routes"));
+  assert.ok(h.fetchCalls.some((c) => c.method === "GET" && c.url === "/_toolbar/routes"));
   assert.match(h.panel.textContent, /Registered Routes \(2\)/);
   assert.equal(h.panel.querySelectorAll("#routes-list tbody tr").length, 2);
   assert.equal(
@@ -1828,7 +1828,7 @@ test("Request renderer shows redirect banner with Inspect redirect switching, qu
             ["page", "2"],
             ["sort", "recent"],
           ],
-          input: { search: "rust", tags: ["lens", "axum"] },
+          input: { search: "rust", tags: ["toolbar", "axum"] },
           response_preview: JSON.stringify({ ok: true, total: 15 }, null, 2),
           request_headers: { accept: ["application/json"] },
           response_headers: { "content-type": ["application/json"] },
@@ -1837,7 +1837,7 @@ test("Request renderer shows redirect banner with Inspect redirect switching, qu
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-dash", [{ id: "request", label: "Request" }], {
         path: "/dashboard",
@@ -1894,7 +1894,7 @@ test("Request renderer shows redirect banner with Inspect redirect switching, qu
       },
     ],
   };
-  const hLegacy = createLensHarness({
+  const hLegacy = createToolbarHarness({
     summaries: [makeSummary("req-legacy", [{ id: "request", label: "Request" }])],
     details: { "req-legacy": legacyDetail },
     initialTab: "request",
@@ -2030,7 +2030,7 @@ test("Timeline renderer displays tracing_span, cache, http, view, and exception 
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary(
         "req-tl-new",
@@ -2140,7 +2140,7 @@ test("Toolbar renders compact pills, duration tooltip, collapsed empty tabs (+N)
     ),
   ];
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries,
     details: {
       "req-2": {
@@ -2156,7 +2156,7 @@ test("Toolbar renders compact pills, duration tooltip, collapsed empty tabs (+N)
       app_env: "local",
       app_debug: true,
       laravel_version: "0.4.0",
-      lens_version: "0.3.0",
+      toolbar_version: "0.3.0",
       active_requests: 1,
       memory_rss_bytes: 52428800,
       uptime_secs: 3725,
@@ -2177,7 +2177,7 @@ test("Toolbar renders compact pills, duration tooltip, collapsed empty tabs (+N)
   assert.match(tooltip, /alice@example\.com/);
   assert.match(tooltip, /local/);
   assert.match(tooltip, /Laravel 0\.4\.0/);
-  assert.match(tooltip, /Lens 0\.3\.0/);
+  assert.match(tooltip, /Toolbar 0\.3\.0/);
   assert.match(tooltip, /debug: on/);
   assert.match(tooltip, /RSS: 50\.00 MB/);
   assert.match(tooltip, /up: 1h 2m/);
@@ -2244,7 +2244,7 @@ test("History filter toggles input and filters request dropdown by method, path,
     }),
   ];
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries,
     details: {
       r1: { id: "r1", collectors: [{ id: "queries", data: { statements: [] } }] },
@@ -2449,10 +2449,15 @@ test("Copy AI copies structured Markdown diagnostic report with status, exceptio
     collectors,
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [summary],
     details: { "req-ai": detail },
-    meta: { app_env: "local", laravel_version: "0.4.0", lens_version: "0.2.0", slow_query_ms: 50 },
+    meta: {
+      app_env: "local",
+      laravel_version: "0.4.0",
+      toolbar_version: "0.2.0",
+      slow_query_ms: 50,
+    },
     initialTab: "queries",
   });
   await flushMicrotasks();
@@ -2465,7 +2470,7 @@ test("Copy AI copies structured Markdown diagnostic report with status, exceptio
   assert.equal(h.copied.length, 1);
   const md = h.copied[0];
 
-  assert.match(md, /# Lens Request Report: POST \/checkout\?step=2/);
+  assert.match(md, /# Toolbar Request Report: POST \/checkout\?step=2/);
   assert.match(md, /## Overview/);
   assert.match(md, /\*\*Status:\*\* 500/);
   assert.match(md, /\*\*User:\*\* bob@example\.com/);
@@ -2502,7 +2507,7 @@ test("Export JSON supports both clipboard fallback and Blob download with valid 
   ]);
 
   // 1) Clipboard fallback when Blob / URL.createObjectURL are absent
-  const hClip = createLensHarness({
+  const hClip = createToolbarHarness({
     summaries: [summary],
     details: { [detail.id]: detail },
     initialTab: "context",
@@ -2521,7 +2526,7 @@ test("Export JSON supports both clipboard fallback and Blob download with valid 
   assert.equal(clipBtn.textContent, "JSON");
 
   // 2) Blob download path when Blob + URL.createObjectURL are available
-  const hBlob = createLensHarness({
+  const hBlob = createToolbarHarness({
     summaries: [summary],
     details: { [detail.id]: detail },
     initialTab: "context",
@@ -2535,7 +2540,7 @@ test("Export JSON supports both clipboard fallback and Blob download with valid 
 
   assert.equal(blobBtn.textContent, "Saved");
   assert.equal(hBlob.downloads.length, 1);
-  assert.equal(hBlob.downloads[0].download, "lens-req_export_1.json");
+  assert.equal(hBlob.downloads[0].download, "toolbar-req_export_1.json");
   assert.equal(hBlob.createdBlobs.length, 1);
   assert.equal(hBlob.createdBlobs[0].blob.type, "application/json");
   assert.deepEqual(JSON.parse(hBlob.createdBlobs[0].blob.textContent), detail);
@@ -2588,7 +2593,7 @@ test("formatSqlPretty preserves newlines after -- and MySQL # comments and does 
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-sql-cmt", [
         { id: "queries", label: "Queries", badge: { count: 3, tone: "default" } },
@@ -2596,7 +2601,7 @@ test("formatSqlPretty preserves newlines after -- and MySQL # comments and does 
     ],
     details: { "req-sql-cmt": detail },
     initialTab: "queries",
-    initialStorage: { laravel_rust_lens_sql_pretty: "true" },
+    initialStorage: { laravel_rs_toolbar_sql_pretty: "true" },
   });
   await flushMicrotasks();
 
@@ -2730,7 +2735,7 @@ test("interpolateSql handles MySQL/MariaDB escaping, Postgres JSONB & dollar-quo
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-interp", [
         { id: "queries", label: "Queries", badge: { count: 10, tone: "warning" } },
@@ -2821,7 +2826,7 @@ test("isExplainableSelect rejects commented CTE DELETE and accepts dollar-quoted
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-cte", [
         { id: "queries", label: "Queries", badge: { count: 2, tone: "default" } },
@@ -2865,7 +2870,7 @@ test("runExplain deduplicates double-clicks, ignores close-explain zombies, hand
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-exp-edge", [
         { id: "queries", label: "Queries", badge: { count: 5, tone: "default" } },
@@ -2924,7 +2929,11 @@ test("runExplain deduplicates double-clicks, ignores close-explain zombies, hand
   const btn0 = h.panel.querySelector('[data-action="explain-query"][data-q-idx="0"]');
   btn0.click();
   btn0.click();
-  assert.equal(explainCallCount, 1, "Rapid double-click must only trigger 1 POST /_lens/explain");
+  assert.equal(
+    explainCallCount,
+    1,
+    "Rapid double-click must only trigger 1 POST /_toolbar/explain",
+  );
   assert.match(
     h.panel.querySelector('.q-row[data-q-idx="0"] .explain-box').textContent,
     /Running EXPLAIN/,
@@ -2999,8 +3008,8 @@ test("runExplain deduplicates double-clicks, ignores close-explain zombies, hand
   assert.match(row4Box.textContent, /No full scan warnings/);
 });
 
-test("Protocol-relative data-endpoint falls back to /_lens and data-style-nonce applies to <style> fallback", async () => {
-  const h = createLensHarness({
+test("Protocol-relative data-endpoint falls back to /_toolbar and data-style-nonce applies to <style> fallback", async () => {
+  const h = createToolbarHarness({
     endpoint: "//evil.com",
     styleNonce: "nonce-csp-789",
     disableAdoptedStyleSheets: true,
@@ -3016,10 +3025,13 @@ test("Protocol-relative data-endpoint falls back to /_lens and data-style-nonce 
   });
   await flushMicrotasks();
 
-  // L-2: Never fetches //evil.com; falls back to /_lens
+  // L-2: Never fetches //evil.com; falls back to /_toolbar
   assert.ok(h.fetchCalls.length > 0);
   for (const call of h.fetchCalls) {
-    assert.ok(call.url.startsWith("/_lens/"), `Expected safe /_lens endpoint, got ${call.url}`);
+    assert.ok(
+      call.url.startsWith("/_toolbar/"),
+      `Expected safe /_toolbar endpoint, got ${call.url}`,
+    );
   }
 
   // L-3: Fallback <style> elements carry the data-style-nonce attribute
@@ -3054,7 +3066,7 @@ test("loadAllRoutes handles error + retry-routes recovery, .route-current matche
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-route-err", [{ id: "route", label: "Route" }], {
         method: "POST",
@@ -3103,7 +3115,7 @@ test("loadAllRoutes handles error + retry-routes recovery, .route-current matche
         return Promise.resolve({
           ok: true,
           status: 200,
-          headers: new Headers({ "x-lens-id": "req-route-err" }),
+          headers: new Headers({ "x-toolbar-id": "req-route-err" }),
           async json() {
             return {};
           },
@@ -3133,7 +3145,7 @@ test("loadAllRoutes handles error + retry-routes recovery, .route-current matche
   assert.doesNotMatch(currentRows[0].textContent, /\bGET\b/);
 
   // Clear resets both allRoutes and showAllRoutes so Routes browser does not wedge on
-  // "Loading registered routes…" and re-opening triggers a fresh GET /_lens/routes
+  // "Loading registered routes…" and re-opening triggers a fresh GET /_toolbar/routes
   h.shadow.querySelector('[data-action="clear"]').click();
   await flushMicrotasks();
   await h.sandbox.fetch("/ping");
@@ -3188,7 +3200,7 @@ test("copy-ai and export-json join in-flight loadDetail, flash Failed on detail.
     ],
   };
 
-  const hJoin = createLensHarness({
+  const hJoin = createToolbarHarness({
     summaries: [
       makeSummary("req-bt", [
         { id: "queries", label: "Queries", badge: { count: 1, tone: "default" } },
@@ -3241,7 +3253,7 @@ test("copy-ai and export-json join in-flight loadDetail, flash Failed on detail.
   assert.equal(exportBtn.textContent, "JSON");
 
   // 3) detail.__error flashes "Failed" on both copy-ai and export-json
-  const hErr = createLensHarness({
+  const hErr = createToolbarHarness({
     summaries: [
       makeSummary("req-missing", [
         { id: "queries", label: "Queries", badge: { count: 1, tone: "default" } },
@@ -3335,7 +3347,7 @@ test("tl-jump-query into a grouped N+1 card syncs state.expandedGroups so first 
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-jump-n1", [
         { id: "queries", label: "Queries", badge: { count: 3, tone: "warning" } },
@@ -3372,11 +3384,11 @@ test("tl-jump-query into a grouped N+1 card syncs state.expandedGroups so first 
   assert.equal(runsEl.hasAttribute("inert"), true);
 });
 
-test("Failed DELETE /_lens/requests flashes Failed on Clear and does not abort in-flight detail fetches", async () => {
+test("Failed DELETE /_toolbar/requests flashes Failed on Clear and does not abort in-flight detail fetches", async () => {
   const detailDeferred = createDeferred();
   let clearAttempt = 0;
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-keep", [
         { id: "queries", label: "Queries", badge: { count: 1, tone: "default" } },
@@ -3444,7 +3456,7 @@ test("Failed DELETE /_lens/requests flashes Failed on Clear and does not abort i
 
 test("slowThresholdMs honors data.slow_threshold_ms (including 0) over meta.slow_query_ms", async () => {
   // 1) Positive data.slow_threshold_ms overrides higher meta.slow_query_ms
-  const h10 = createLensHarness({
+  const h10 = createToolbarHarness({
     summaries: [
       makeSummary("req-st10", [
         { id: "queries", label: "Queries", badge: { count: 2, tone: "warning" } },
@@ -3479,7 +3491,7 @@ test("slowThresholdMs honors data.slow_threshold_ms (including 0) over meta.slow
   assert.match(slowBtn10.textContent, /1 slow \(≥10ms\)/);
 
   // 2) data.slow_threshold_ms === 0 is honored (not treated as falsy)
-  const h0 = createLensHarness({
+  const h0 = createToolbarHarness({
     summaries: [
       makeSummary("req-st0", [
         { id: "queries", label: "Queries", badge: { count: 2, tone: "warning" } },
@@ -3536,7 +3548,7 @@ test("Evicted redirect_from renders disabled buttons and never corrupts selected
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-after", [{ id: "request", label: "Request" }], {
         path: "/dashboard",
@@ -3663,7 +3675,7 @@ test("Attribute-breakout XSS payloads are neutralized across request, route, mes
       duration_ms: 5,
       collectors: [{ id, label: id, data }],
     };
-    const h = createLensHarness({
+    const h = createToolbarHarness({
       summaries: [
         makeSummary(detail.id, [{ id, label: id, badge: { count: 1, tone: "default" } }], {
           path: `/${attrXss}`,
@@ -3745,7 +3757,7 @@ test("formatSqlPretty handles dot-qualified columns, bare CR after -- comments, 
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-pretty-r2", [
         { id: "queries", label: "Queries", badge: { count: 3, tone: "default" } },
@@ -3753,7 +3765,7 @@ test("formatSqlPretty handles dot-qualified columns, bare CR after -- comments, 
     ],
     details: { "req-pretty-r2": detail },
     initialTab: "queries",
-    initialStorage: { laravel_rust_lens_sql_pretty: "true" },
+    initialStorage: { laravel_rs_toolbar_sql_pretty: "true" },
   });
   await flushMicrotasks();
 
@@ -3858,7 +3870,7 @@ test("interpolateSql & readSqlToken handle SQLite brackets, Postgres non-ASCII d
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-interp-r2", [
         { id: "queries", label: "Queries", badge: { count: 8, tone: "default" } },
@@ -3932,7 +3944,7 @@ test("isExplainableSelect accepts parenthesized CTE SELECT and rejects FOR UPDAT
     ],
   };
 
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-explain-r2", [
         { id: "queries", label: "Queries", badge: { count: 4, tone: "default" } },
@@ -4032,7 +4044,7 @@ test("isWarnExplainRow highlights ALL only on MySQL type column (not non-type co
   };
 
   let callIdx = 0;
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     summaries: [
       makeSummary("req-warn-r2", [
         { id: "queries", label: "Queries", badge: { count: 3, tone: "default" } },
@@ -4119,7 +4131,7 @@ test("Security L-2/L-3/L-4/M-4: backslash endpoint fallback, data-style-nonce cl
   };
 
   // L-2 + L-3 + M-4: backslash endpoint, nonce removed from <script>, vscode://{file} rejected
-  const h = createLensHarness({
+  const h = createToolbarHarness({
     endpoint: "/\\evil.com",
     styleNonce: "nonce-r2-secret",
     disableAdoptedStyleSheets: true,
@@ -4139,10 +4151,10 @@ test("Security L-2/L-3/L-4/M-4: backslash endpoint fallback, data-style-nonce cl
   });
   await flushMicrotasks();
 
-  // L-2: /\\evil.com falls back to /_lens
+  // L-2: /\\evil.com falls back to /_toolbar
   assert.ok(h.fetchCalls.length > 0);
   for (const call of h.fetchCalls) {
-    assert.ok(call.url.startsWith("/_lens/"), `Expected /_lens fallback, got ${call.url}`);
+    assert.ok(call.url.startsWith("/_toolbar/"), `Expected /_toolbar fallback, got ${call.url}`);
   }
 
   // L-3: data-style-nonce is removed from <script> after boot while <style> receives nonce
@@ -4212,7 +4224,7 @@ test("Timeline truncation badge sums all 8 truncation counters including cache, 
     ],
   };
 
-  const hAll8 = createLensHarness({
+  const hAll8 = createToolbarHarness({
     summaries: [makeSummary("req-trunc-8", [{ id: "timeline", label: "Timeline" }])],
     details: { "req-trunc-8": detailAll8 },
     initialTab: "timeline",
@@ -4258,7 +4270,7 @@ test("Timeline truncation badge sums all 8 truncation counters including cache, 
     ],
   };
 
-  const hNew4 = createLensHarness({
+  const hNew4 = createToolbarHarness({
     summaries: [makeSummary("req-trunc-4", [{ id: "timeline", label: "Timeline" }])],
     details: { "req-trunc-4": detailNew4 },
     initialTab: "timeline",

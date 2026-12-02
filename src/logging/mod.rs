@@ -16,16 +16,16 @@ use self::telemetry::{
     handle_framework_telemetry, is_telemetry_target,
 };
 use crate::redact::extract_redacted_context_strings;
-use crate::store::{LensStore, MessageLevel, MessageMetadata, RequestScope, active_scope};
+use crate::store::{MessageLevel, MessageMetadata, RequestScope, ToolbarStore, active_scope};
 
-const SELF_TARGET: &str = "laravel_rust_lens";
+const SELF_TARGET: &str = "laravel_rs_toolbar";
 const LARAVEL_ERRORS_TARGET: &str = "laravel::errors";
 
-/// Targets ignored at all levels by default because Lens captures them in dedicated tabs.
+/// Targets ignored at all levels by default because Toolbar captures them in dedicated tabs.
 const DEFAULT_IGNORED_TARGETS: &[&str] = &["sqlx::query"];
 
 /// Low-level transport/runtime targets ignored at `DEBUG` and `TRACE` by default so
-/// setting `LENS_LOG_LEVEL=debug` does not drown application logs in framing noise.
+/// setting `TOOLBAR_LOG_LEVEL=debug` does not drown application logs in framing noise.
 /// `INFO`, `WARN`, and `ERROR` events from these targets are still captured.
 const DEFAULT_NOISY_DEBUG_TARGETS: &[&str] =
     &["hyper", "hyper_util", "h2", "mio", "rustls", "want"];
@@ -61,7 +61,7 @@ const DEFAULT_IGNORED_SPAN_TARGETS: &[&str] = &[
 ];
 
 /// Shared capture mode toggles used across collector registration, log-layer planning,
-/// [`LensLogLayer`], and [`LensTracingFilter`].
+/// [`ToolbarLogLayer`], and [`ToolbarTracingFilter`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CaptureFlags {
     pub(crate) messages: bool,
@@ -92,12 +92,12 @@ impl CaptureFlags {
 }
 
 /// A [`tracing_subscriber::Layer`] that captures `tracing` (and `log`-bridged) events into
-/// the active Lens request's Messages tab, routes framework telemetry events (`laravel::cache`,
+/// the active Toolbar request's Messages tab, routes framework telemetry events (`laravel::cache`,
 /// `laravel::http::client`, `laravel::mail`, `laravel::sms`, `laravel::view`) into their
 /// dedicated request buffers, and automatically records application `tracing` spans on the
 /// Timeline tab.
 ///
-/// [`crate::LensServiceProvider`] registers this layer automatically via
+/// [`crate::ToolbarServiceProvider`] registers this layer automatically via
 /// `laravel::container::Registrar::logging()` whenever any Messages, Telemetry, or Timeline
 /// collector is enabled, so standard `tracing::info!`, `tracing::warn!`, `tracing::error!`,
 /// `tracing::debug!`, framework telemetry, and application spans appear in the toolbar with
@@ -107,9 +107,9 @@ impl CaptureFlags {
 /// immediately without allocating or acquiring any lock.
 ///
 /// If your application installs a custom global `tracing` subscriber before
-/// `Application::run()`, you can attach `LensLogLayer::new()` directly to your subscriber.
+/// `Application::run()`, you can attach `ToolbarLogLayer::new()` directly to your subscriber.
 #[derive(Clone, Debug)]
-pub struct LensLogLayer {
+pub struct ToolbarLogLayer {
     store_nonce: Option<u64>,
     ignored_targets: Arc<[String]>,
     include_default_ignored: bool,
@@ -117,14 +117,14 @@ pub struct LensLogLayer {
     message_filter: Option<Arc<EnvFilter>>,
 }
 
-impl Default for LensLogLayer {
+impl Default for ToolbarLogLayer {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl LensLogLayer {
-    /// Creates a log layer that captures events into whichever Lens request scope is active
+impl ToolbarLogLayer {
+    /// Creates a log layer that captures events into whichever Toolbar request scope is active
     /// on the current Tokio task.
     #[must_use]
     pub fn new() -> Self {
@@ -139,7 +139,7 @@ impl LensLogLayer {
 
     /// Creates a log layer scoped specifically to requests profiled by `store`.
     #[must_use]
-    pub fn for_store(store: &LensStore) -> Self {
+    pub fn for_store(store: &ToolbarStore) -> Self {
         Self {
             store_nonce: Some(store.nonce()),
             ignored_targets: Arc::from([]),
@@ -175,7 +175,7 @@ impl LensLogLayer {
     /// default Messages suppression for framework telemetry targets, and default span
     /// target exclusions).
     ///
-    /// Events and spans from `laravel_rust_lens` itself are always ignored to prevent
+    /// Events and spans from `laravel_rs_toolbar` itself are always ignored to prevent
     /// recursive logging.
     #[must_use]
     pub const fn without_default_ignored_targets(mut self) -> Self {
@@ -226,7 +226,7 @@ impl LensLogLayer {
         S: Subscriber + for<'a> LookupSpan<'a>,
     {
         let user_filter = Arc::new(build_env_filter(primary_filter, fallback_level));
-        let filter = LensTracingFilter::new(Arc::clone(&user_filter), self.capture);
+        let filter = ToolbarTracingFilter::new(Arc::clone(&user_filter), self.capture);
         self.message_filter = Some(user_filter);
         self.with_filter(filter)
     }
@@ -272,16 +272,16 @@ impl LensLogLayer {
     }
 }
 
-/// Per-layer [`tracing_subscriber::layer::Filter`] attached alongside [`LensLogLayer`] that
+/// Per-layer [`tracing_subscriber::layer::Filter`] attached alongside [`ToolbarLogLayer`] that
 /// enforces the user's configured [`EnvFilter`] while always admitting `laravel-rust` framework
 /// telemetry targets up to `DEBUG` when telemetry capture is enabled.
 #[derive(Debug)]
-pub(crate) struct LensTracingFilter {
+pub(crate) struct ToolbarTracingFilter {
     user_filter: Arc<EnvFilter>,
     capture: CaptureFlags,
 }
 
-impl LensTracingFilter {
+impl ToolbarTracingFilter {
     pub(crate) const fn new(user_filter: Arc<EnvFilter>, capture: CaptureFlags) -> Self {
         Self {
             user_filter,
@@ -300,7 +300,7 @@ impl LensTracingFilter {
     }
 }
 
-impl<S> Filter<S> for LensTracingFilter
+impl<S> Filter<S> for ToolbarTracingFilter
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
@@ -400,7 +400,7 @@ struct SpanTiming {
     started: Instant,
 }
 
-impl<S> Layer<S> for LensLogLayer
+impl<S> Layer<S> for ToolbarLogLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
@@ -641,12 +641,12 @@ mod tests {
         assert!(matches_target("hyper::proto::h1", "hyper"));
         assert!(!matches_target("hyperdrive::app", "hyper"));
         assert!(matches_target(
-            "laravel_rust_lens::store",
-            "laravel_rust_lens"
+            "laravel_rs_toolbar::store",
+            "laravel_rs_toolbar"
         ));
         assert!(!matches_target(
-            "laravel_rust_lens_ext",
-            "laravel_rust_lens"
+            "laravel_rs_toolbar_ext",
+            "laravel_rs_toolbar"
         ));
     }
 
@@ -671,7 +671,7 @@ mod tests {
     async fn captures_tracing_events_fields_and_filters_noisy_targets() {
         let scope = RequestScope::new_for_test();
         let subscriber = Registry::default().with(
-            LensLogLayer::new()
+            ToolbarLogLayer::new()
                 .with_ignored_targets(["noisy_pkg"])
                 .with_filter(build_env_filter(Some("debug"), "info")),
         );
@@ -688,7 +688,7 @@ mod tests {
                     "card declined"
                 );
                 // Should be ignored: self target, default sqlx::query, hyper debug, custom ignored
-                tracing::error!(target: "laravel_rust_lens::store", "internal self log");
+                tracing::error!(target: "laravel_rs_toolbar::store", "internal self log");
                 tracing::info!(target: "sqlx::query", "SELECT 1");
                 tracing::debug!(target: "hyper::proto", "frame read");
                 tracing::warn!(target: "hyper::proto", "connection reset");
@@ -702,7 +702,7 @@ mod tests {
         assert_captured_app_messages(&snapshot.messages);
     }
 
-    fn assert_captured_app_messages(messages: &[crate::store::LensMessage]) {
+    fn assert_captured_app_messages(messages: &[crate::store::ToolbarMessage]) {
         assert_eq!(messages[0].level, MessageLevel::Debug);
         assert_eq!(messages[0].message, "checked session");
         assert_eq!(messages[0].target.as_deref(), Some("app::auth"));
@@ -763,7 +763,7 @@ mod tests {
         }
 
         let scope = RequestScope::new_for_test();
-        let subscriber = Registry::default().with(LensLogLayer::new());
+        let subscriber = Registry::default().with(ToolbarLogLayer::new());
 
         scope
             .run(async {
@@ -821,7 +821,7 @@ mod tests {
     #[tokio::test]
     async fn ignores_events_outside_request_scope_and_respects_without_default_ignored() {
         let dispatch = tracing::Dispatch::new(
-            Registry::default().with(LensLogLayer::new().without_default_ignored_targets()),
+            Registry::default().with(ToolbarLogLayer::new().without_default_ignored_targets()),
         );
 
         // Outside any request scope: safe no-op
@@ -834,7 +834,7 @@ mod tests {
             .run(async {
                 tracing::info!(target: "sqlx::query", "SELECT 1");
                 // Self target is STILL ignored even with without_default_ignored_targets()
-                tracing::warn!(target: "laravel_rust_lens", "never captured");
+                tracing::warn!(target: "laravel_rs_toolbar", "never captured");
             })
             .with_subscriber(dispatch)
             .await;
@@ -859,7 +859,7 @@ mod tests {
 
         let formats = AtomicUsize::new(0);
         let scope = RequestScope::new_for_test_with_limit(2);
-        let subscriber = Registry::default().with(LensLogLayer::new());
+        let subscriber = Registry::default().with(ToolbarLogLayer::new());
 
         scope
             .run(async {
@@ -882,7 +882,7 @@ mod tests {
 
         let dispatch = tracing::Dispatch::new(
             Registry::default().with(
-                LensLogLayer::new()
+                ToolbarLogLayer::new()
                     .with_ignored_targets(["custom_noisy"])
                     .with_filter(build_env_filter(Some("debug"), "info")),
             ),
@@ -907,8 +907,9 @@ mod tests {
 
                 // All noisy/runtime/framework/self/custom-ignored span targets must be skipped.
                 {
-                    let _lens =
-                        tracing::info_span!(target: "laravel_rust_lens::mw", "lens_span").entered();
+                    let _toolbar =
+                        tracing::info_span!(target: "laravel_rs_toolbar::mw", "toolbar_span")
+                            .entered();
                     let _sqlx = tracing::info_span!(target: "sqlx::query", "sql_span").entered();
                     let _hyper =
                         tracing::info_span!(target: "hyper::proto::h1", "hyper_span").entered();
@@ -941,7 +942,7 @@ mod tests {
         // Disabling span capture via `with_capture_spans(false)` suppresses all tracing spans.
         let disabled_scope = RequestScope::new_for_test();
         let disabled_subscriber =
-            Registry::default().with(LensLogLayer::new().with_capture_spans(false));
+            Registry::default().with(ToolbarLogLayer::new().with_capture_spans(false));
 
         disabled_scope
             .run(async {
@@ -955,10 +956,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lens_tracing_filter_admits_debug_telemetry_at_info_without_leaking_to_messages() {
+    async fn toolbar_tracing_filter_admits_debug_telemetry_at_info_without_leaking_to_messages() {
         let scope = RequestScope::new_for_test();
         let subscriber = Registry::default().with(
-            LensLogLayer::new()
+            ToolbarLogLayer::new()
                 .without_default_ignored_targets()
                 .into_filtered_layer(None, "info"),
         );
@@ -969,7 +970,7 @@ mod tests {
                 tracing::debug!(target: "app::noise", "ignored debug app log");
                 // INFO app event passes user_filter=info.
                 tracing::info!(target: "app::orders", "order placed");
-                // Framework DEBUG telemetry passes LensTracingFilter even at LOG_LEVEL=info,
+                // Framework DEBUG telemetry passes ToolbarTracingFilter even at LOG_LEVEL=info,
                 // populates its dedicated buffer, and MUST NOT leak into Messages even when
                 // `without_default_ignored_targets()` is enabled!
                 tracing::debug!(

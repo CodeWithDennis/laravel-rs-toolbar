@@ -30,8 +30,8 @@ use serde_json::Value;
 use crate::logging::CaptureFlags;
 use crate::store::{
     CapturedCacheEvent, CapturedException, CapturedHttpCall, CapturedMail, CapturedQuery,
-    CapturedView, LensMessage, LensStore, RequestScope, RequestSummary, TimelineSpan, TracingSpan,
-    round_ms,
+    CapturedView, RequestScope, RequestSummary, TimelineSpan, ToolbarMessage, ToolbarStore,
+    TracingSpan, round_ms,
 };
 
 pub use self::auth::AuthCollector;
@@ -108,8 +108,8 @@ pub trait Entry: Serialize + Send + Sync + 'static {}
 impl<T: Serialize + Send + Sync + 'static> Entry for T {}
 
 /// Internal accumulator populated by built-in collectors during [`Collector::register`] so
-/// [`crate::LensServiceProvider`] registers a single unified [`crate::LensLogLayer`] and
-/// [`crate::logging::LensTracingFilter`] after all collector hooks complete.
+/// [`crate::ToolbarServiceProvider`] registers a single unified [`crate::ToolbarLogLayer`] and
+/// [`crate::logging::ToolbarTracingFilter`] after all collector hooks complete.
 pub(crate) struct LogCaptureRegistration {
     pub(crate) capture: CaptureFlags,
     pub(crate) capture_spans_override: Option<bool>,
@@ -134,7 +134,7 @@ impl LogCaptureRegistration {
 #[non_exhaustive]
 pub struct RegisterContext<'a> {
     registrar: &'a mut Registrar,
-    store: Arc<LensStore>,
+    store: Arc<ToolbarStore>,
     scripts: &'a mut Vec<String>,
     log_capture: &'a mut LogCaptureRegistration,
 }
@@ -150,7 +150,7 @@ impl fmt::Debug for RegisterContext<'_> {
 impl<'a> RegisterContext<'a> {
     pub(crate) fn new(
         registrar: &'a mut Registrar,
-        store: Arc<LensStore>,
+        store: Arc<ToolbarStore>,
         scripts: &'a mut Vec<String>,
         log_capture: &'a mut LogCaptureRegistration,
     ) -> Self {
@@ -168,12 +168,12 @@ impl<'a> RegisterContext<'a> {
         self.registrar
     }
 
-    /// Returns the shared [`LensStore`] for callbacks registered during setup.
-    pub fn store(&self) -> &Arc<LensStore> {
+    /// Returns the shared [`ToolbarStore`] for callbacks registered during setup.
+    pub fn store(&self) -> &Arc<ToolbarStore> {
         &self.store
     }
 
-    /// Registers an additional JavaScript asset URL injected after the core Lens script.
+    /// Registers an additional JavaScript asset URL injected after the core Toolbar script.
     pub fn add_script(&mut self, url: impl Into<String>) {
         self.scripts.push(url.into());
     }
@@ -212,7 +212,7 @@ impl<'a> RegisterContext<'a> {
 #[non_exhaustive]
 pub struct BootContext<'a> {
     container: &'a Container,
-    store: &'a Arc<LensStore>,
+    store: &'a Arc<ToolbarStore>,
 }
 
 impl fmt::Debug for BootContext<'_> {
@@ -222,7 +222,7 @@ impl fmt::Debug for BootContext<'_> {
 }
 
 impl<'a> BootContext<'a> {
-    pub(crate) fn new(container: &'a Container, store: &'a Arc<LensStore>) -> Self {
+    pub(crate) fn new(container: &'a Container, store: &'a Arc<ToolbarStore>) -> Self {
         Self { container, store }
     }
 
@@ -231,8 +231,8 @@ impl<'a> BootContext<'a> {
         self.container
     }
 
-    /// Returns the shared [`LensStore`].
-    pub fn store(&self) -> &Arc<LensStore> {
+    /// Returns the shared [`ToolbarStore`].
+    pub fn store(&self) -> &Arc<ToolbarStore> {
         self.store
     }
 }
@@ -279,7 +279,7 @@ pub struct RequestSnapshot {
     /// Executed SQL queries captured during the request.
     pub queries: Vec<CapturedQuery>,
     /// Messages captured from `tracing` / `laravel-rust` logging during the request.
-    pub messages: Vec<LensMessage>,
+    pub messages: Vec<ToolbarMessage>,
     /// Timed spans recorded via [`crate::measure`].
     pub spans: Vec<TimelineSpan>,
     /// Reported framework errors and exceptions captured during the request.
@@ -430,16 +430,16 @@ pub struct CollectorOutput {
     /// Optional numeric badge and tone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge: Option<Badge>,
-    /// Collector JSON payload rendered in the Lens panel.
+    /// Collector JSON payload rendered in the Toolbar panel.
     pub data: Value,
 }
 
-/// Extension point for adding custom tabs, listeners, and request hooks to the Lens.
+/// Extension point for adding custom tabs, listeners, and request hooks to the Toolbar.
 pub trait Collector: Send + Sync + 'static {
     /// Unique tab identifier (e.g. `"queries"`, `"cache"`).
     fn id(&self) -> Cow<'static, str>;
 
-    /// Display label rendered in the Lens tab strip.
+    /// Display label rendered in the Toolbar tab strip.
     fn label(&self) -> Cow<'static, str>;
 
     /// Optional register-phase hook with access to [`Registrar`] (events, errors, routes, scripts).
@@ -467,7 +467,7 @@ pub trait Collector: Send + Sync + 'static {
         None
     }
 
-    /// Collects structured JSON data rendered by the Lens UI.
+    /// Collects structured JSON data rendered by the Toolbar UI.
     fn collect(&self, cx: &CollectContext<'_>) -> Value;
 }
 

@@ -11,7 +11,7 @@ use crate::collector::{
 use crate::sql::{SqlDialect, compact_text, exact_query_key, summarize_sql_for_dialect};
 use crate::store::{
     CacheOperation, CapturedCacheEvent, CapturedException, CapturedHttpCall, CapturedQuery,
-    CapturedView, LensMessage, MessageLevel, TimelineSpan, TracingSpan, round_ms,
+    CapturedView, MessageLevel, TimelineSpan, ToolbarMessage, TracingSpan, round_ms,
 };
 
 /// Built-in collector for the chronological request waterfall (SQL queries,
@@ -203,7 +203,7 @@ enum RawTimelinePayload<'a> {
     },
     Message {
         index: usize,
-        message: &'a LensMessage,
+        message: &'a ToolbarMessage,
     },
     Cache {
         index: usize,
@@ -849,7 +849,7 @@ mod tests {
         q_dup.elapsed = Duration::from_millis(1);
 
         snapshot.queries = vec![q_late, q_early, q_dup];
-        snapshot.messages.push(LensMessage::new(
+        snapshot.messages.push(ToolbarMessage::new(
             MessageLevel::Info,
             "loaded",
             1_700_000_000,
@@ -944,7 +944,7 @@ mod tests {
         snapshot.queries = vec![q_overshoot, q_inside_inner, q_opaque_1, q_opaque_2];
 
         // Message exactly at end of `overlap` (15ms) must have depth 0 (not nested inside)
-        snapshot.messages.push(LensMessage::new(
+        snapshot.messages.push(ToolbarMessage::new(
             MessageLevel::Info,
             "at boundary",
             1_700_000_000,

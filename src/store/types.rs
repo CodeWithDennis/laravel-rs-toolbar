@@ -68,7 +68,7 @@ pub(crate) fn deserialize_duration_ms<'de, D: Deserializer<'de>>(
     Ok(duration_from_ms(ms))
 }
 
-/// Severity level for a captured log or custom Lens message.
+/// Severity level for a captured log or custom Toolbar message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
@@ -100,7 +100,7 @@ impl From<tracing::Level> for MessageLevel {
 /// Message captured from `tracing` / `laravel-rust` logging.
 #[derive(Clone, Debug, Serialize)]
 #[non_exhaustive]
-pub struct LensMessage {
+pub struct ToolbarMessage {
     /// Severity level.
     pub level: MessageLevel,
     /// Message text.
@@ -124,8 +124,8 @@ pub struct LensMessage {
     pub offset: Duration,
 }
 
-impl LensMessage {
-    /// Creates a [`LensMessage`] fixture (useful when unit-testing custom collectors).
+impl ToolbarMessage {
+    /// Creates a [`ToolbarMessage`] fixture (useful when unit-testing custom collectors).
     #[must_use]
     pub fn new(
         level: MessageLevel,
@@ -757,7 +757,7 @@ pub struct CollectorBadgeSummary {
     pub badge: Option<Badge>,
 }
 
-/// Lightweight request summary returned by `GET /_lens/requests`.
+/// Lightweight request summary returned by `GET /_toolbar/requests`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RequestSummaryItem {
@@ -779,7 +779,7 @@ pub struct RequestSummaryItem {
     pub collectors: Vec<CollectorBadgeSummary>,
 }
 
-/// Full profile with serialized collector payloads returned by `GET /_lens/requests/{id}`.
+/// Full profile with serialized collector payloads returned by `GET /_toolbar/requests/{id}`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RequestProfile {
@@ -823,10 +823,10 @@ impl RequestProfile {
     }
 }
 
-/// Runtime metadata exposed by Lens endpoints for UI configuration and status display.
+/// Runtime metadata exposed by Toolbar endpoints for UI configuration and status display.
 #[derive(Clone, Debug, Serialize)]
 #[non_exhaustive]
-pub struct LensMeta {
+pub struct ToolbarMeta {
     /// Slow query threshold in milliseconds.
     pub slow_query_ms: f64,
     /// Configured IDE identifier or URL template for source links.
@@ -843,8 +843,8 @@ pub struct LensMeta {
     pub app_debug: bool,
     /// Version of the `laravel-rust` framework.
     pub laravel_version: &'static str,
-    /// Version of the `laravel-rust-lens` crate.
-    pub lens_version: &'static str,
+    /// Version of the `laravel-rs-toolbar` crate.
+    pub toolbar_version: &'static str,
     /// Number of currently in-flight profiled requests.
     pub active_requests: usize,
     /// Current process resident set size in bytes (populated on Linux).
@@ -854,7 +854,7 @@ pub struct LensMeta {
     pub uptime_secs: u64,
 }
 
-/// Serializable route entry exposed by `GET /_lens/routes`.
+/// Serializable route entry exposed by `GET /_toolbar/routes`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct RouteEntry {

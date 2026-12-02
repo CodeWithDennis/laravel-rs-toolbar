@@ -1,11 +1,11 @@
-// Shared lightweight DOM, CSS selector, and HTML parser helpers for Lens frontend tests.
+// Shared lightweight DOM, CSS selector, and HTML parser helpers for Toolbar frontend tests.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-export const LENS_JS_PATH = fileURLToPath(
-  new URL("../../resources/assets/lens.js", import.meta.url),
+export const TOOLBAR_JS_PATH = fileURLToPath(
+  new URL("../../resources/assets/toolbar.js", import.meta.url),
 );
-export const LENS_JS_SOURCE = readFileSync(LENS_JS_PATH, "utf8");
+export const TOOLBAR_JS_SOURCE = readFileSync(TOOLBAR_JS_PATH, "utf8");
 
 export function decodeHtmlEntities(str) {
   return str

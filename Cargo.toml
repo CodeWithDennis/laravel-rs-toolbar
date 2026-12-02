@@ -1,12 +1,12 @@
 [package]
-name = "laravel-rust-lens"
-version = "0.3.0"
+name = "laravel-rs-toolbar"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 description = "Extensible developer inspector toolbar for laravel-rust applications"
-repository = "https://github.com/CodeWithDennis/laravel-rust-lens"
-keywords = ["laravel", "lens", "profiler", "devtools", "web"]
+repository = "https://github.com/CodeWithDennis/laravel-rs-toolbar"
+keywords = ["laravel", "toolbar", "profiler", "devtools", "web"]
 categories = ["development-tools::debugging", "web-programming"]
 include = [
   "Cargo.toml",
@@ -15,7 +15,7 @@ include = [
   "src/**",
   "resources/**",
   "tests/common/mod.rs",
-  "tests/lens.rs",
+  "tests/toolbar.rs",
   "tests/logging_integration.rs",
 ]
 
