@@ -4498,8 +4498,18 @@ test("refresh replaces stale request history when server responds with reset: tr
 
 test("more-tabs and actions menus close visually when clicking in-place panel actions", async () => {
   const statements = [
-    { sql: "SELECT * FROM users WHERE id = ?", driver: "sqlite", elapsed_ms: 1.2, bindings: [{ type_name: "i64", value: "1" }] },
-    { sql: "SELECT * FROM users WHERE id = ?", driver: "sqlite", elapsed_ms: 1.1, bindings: [{ type_name: "i64", value: "1" }] },
+    {
+      sql: "SELECT * FROM users WHERE id = ?",
+      driver: "sqlite",
+      elapsed_ms: 1.2,
+      bindings: [{ type_name: "i64", value: "1" }],
+    },
+    {
+      sql: "SELECT * FROM users WHERE id = ?",
+      driver: "sqlite",
+      elapsed_ms: 1.1,
+      bindings: [{ type_name: "i64", value: "1" }],
+    },
   ];
   const detail = {
     id: "req-menu-sync",
@@ -4537,7 +4547,11 @@ test("more-tabs and actions menus close visually when clicking in-place panel ac
 
   const prettyBtn = h.panel.querySelector('[data-action="toggle-sql-pretty"]');
   prettyBtn.click();
-  assert.equal(actionsMenu.hidden, true, "Actions menu must hide when clicking an in-place panel action");
+  assert.equal(
+    actionsMenu.hidden,
+    true,
+    "Actions menu must hide when clicking an in-place panel action",
+  );
   assert.equal(actionsBtn.getAttribute("aria-expanded"), "false");
 
   // Clicking the trigger once should re-open it (proving state and DOM are in sync)
@@ -4596,7 +4610,9 @@ test("SQLite/MySQL dialect rules do not parse Postgres $$ or ?|/?& operators", a
     path: "/dialect",
     status: 200,
     duration_ms: 5,
-    collectors: [{ id: "queries", label: "Queries", data: { count: statements.length, statements } }],
+    collectors: [
+      { id: "queries", label: "Queries", data: { count: statements.length, statements } },
+    ],
   };
 
   const h = createToolbarHarness({
@@ -4621,7 +4637,11 @@ test("SQLite/MySQL dialect rules do not parse Postgres $$ or ?|/?& operators", a
   // SQLite $$x$$ must NOT be highlighted as a Postgres dollar-quoted string
   const sqlBlocks = h.panel.querySelectorAll(".q-sql");
   const sqliteDollarStrings = sqlBlocks[2].querySelectorAll(".sql-str");
-  assert.equal(sqliteDollarStrings.length, 0, "SQLite must not highlight $$...$$ as a string literal");
+  assert.equal(
+    sqliteDollarStrings.length,
+    0,
+    "SQLite must not highlight $$...$$ as a string literal",
+  );
 
   // And isExplainableSelect must accept unclosed $$ on SQLite (matching Rust),
   // whereas Postgres dollar-quote parsing would treat it as an unclosed string literal.
@@ -4655,7 +4675,9 @@ test("unquoteRustDebugString preserves backslashes on unrecognized, malformed, o
     path: "/unquote",
     status: 200,
     duration_ms: 4,
-    collectors: [{ id: "queries", label: "Queries", data: { count: statements.length, statements } }],
+    collectors: [
+      { id: "queries", label: "Queries", data: { count: statements.length, statements } },
+    ],
   };
 
   const h = createToolbarHarness({
@@ -4682,4 +4704,3 @@ test("unquoteRustDebugString preserves backslashes on unrecognized, malformed, o
 
   assert.equal(h.copied.at(-1), "SELECT 'bad \\\\q'");
 });
-
