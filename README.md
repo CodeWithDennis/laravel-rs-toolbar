@@ -2,7 +2,7 @@
 
 A lightweight developer toolbar for [`laravel-rust`](https://crates.io/crates/laravel-rust) apps — inspect SQL queries, request timelines, logs, Inertia props, cache, session, auth, and more right inside your browser.
 
-![laravel-rs-toolbar Queries and EXPLAIN running in a Laravel Rust app](docs/screenshot.png)
+![laravel-rs-toolbar Timeline Waterfall running in a Laravel Rust app](https://github.com/CodeWithDennis/laravel-rs-toolbar/raw/main/docs/screenshot-timeline-dark.png)
 
 ## Why Use Toolbar?
 
@@ -126,24 +126,6 @@ let users = laravel_rs_toolbar::measure("load_users", async {
 ```
 
 You can also add custom tabs with `.with_collector(...)`, remove built-in tabs with `.without_collector("mail")`, or register all routes upfront for **Browse All Routes** with `laravel_rs_toolbar::register_routes(&app).await`.
-
----
-
-## Screenshots
-
-### Queries & Inline `EXPLAIN` (Dark Mode)
-
-![laravel-rs-toolbar Queries and EXPLAIN in dark mode](docs/screenshot-dark.png)
-
-### Request Timeline Waterfall (Light & Dark Mode)
-
-![laravel-rs-toolbar Timeline Waterfall in light mode](docs/screenshot-timeline.png)
-
-![laravel-rs-toolbar Timeline Waterfall in dark mode](docs/screenshot-timeline-dark.png)
-
-### Inertia Views, Redirects & Automatic Redaction
-
-![laravel-rs-toolbar Views tab showing Inertia props with automatic redaction](docs/screenshot-views.png)
 
 ---
 
