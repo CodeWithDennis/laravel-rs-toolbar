@@ -629,7 +629,7 @@ fn dollar_quote_tag_len(src: &str, pos: usize) -> Option<usize> {
 /// at most one trailing semicolon removed.
 #[cfg(any(feature = "database", test))]
 pub(crate) fn validate_explainable_sql(dialect: SqlDialect, sql: &str) -> Result<String, String> {
-    if sql.contains(TRUNCATED_SUFFIX) {
+    if sql.trim_end().ends_with(TRUNCATED_SUFFIX) {
         return Err("Truncated SQL statements cannot be explained".to_owned());
     }
 
@@ -1538,7 +1538,7 @@ mod tests {
             "SELECT * FROM users FOR SHARE",
             "SELECT * FROM users FOR KEY SHARE",
             "SELECT * FROM users LOCK IN SHARE MODE",
-            "SELECT * FROM users WHERE note = 'abc… [truncated]'",
+            "SELECT * FROM users WHERE id = 1… [truncated]",
             "SELECT * FROM users WHERE name = 'unclosed",
             "SELECT * FROM users /* unclosed comment",
             "SELECT * FROM \"unclosed",
@@ -1643,5 +1643,23 @@ mod tests {
         let opaque = CapturedQuery::new("sqlite", "sqlite", "SELECT ?", Duration::from_millis(1))
             .with_bindings(vec![CapturedBinding::new("Option<i64>", None)]);
         assert_eq!(exact_query_key(&opaque), None);
+    }
+
+    #[test]
+    fn explain_allows_truncated_suffix_inside_string_literal_but_rejects_trailing_truncation() {
+        assert!(
+            validate_explainable_sql(
+                SqlDialect::Sqlite,
+                "SELECT * FROM audit WHERE note = 'first run… [truncated]'"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_explainable_sql(
+                SqlDialect::Sqlite,
+                "SELECT * FROM audit WHERE id = 1… [truncated]"
+            )
+            .is_err()
+        );
     }
 }

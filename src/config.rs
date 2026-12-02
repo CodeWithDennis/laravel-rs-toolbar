@@ -218,6 +218,9 @@ pub(crate) fn strip_port(host_header: &str) -> Option<&str> {
     if trimmed.contains(']') || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some(trimmed);
+    }
     if let Some((host, port)) = trimmed.split_once(':') {
         if host.is_empty() || !is_valid_port(port) {
             return None;
@@ -431,5 +434,13 @@ mod tests {
         assert_eq!(cfg.persist_dir, None);
         assert!(cfg.capture_spans);
         assert!(cfg.explain_enabled);
+    }
+
+    #[test]
+    fn strip_port_accepts_bare_ipv6_literals() {
+        assert_eq!(strip_port("::1"), Some("::1"));
+        assert_eq!(strip_port("[::1]:8000"), Some("::1"));
+        assert_eq!(strip_port("2001:db8::1"), Some("2001:db8::1"));
+        assert_eq!(strip_port("evil.com:80:80"), None);
     }
 }

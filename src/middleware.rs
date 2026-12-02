@@ -754,15 +754,17 @@ impl io::Write for BoundedWriter {
         if self.truncated {
             return Err(io::Error::other("bounded writer limit reached"));
         }
-        let remaining = self.limit.saturating_sub(self.buf.len());
-        if data.len() <= remaining {
-            self.buf.extend_from_slice(data);
-            Ok(data.len())
-        } else {
-            self.buf.extend_from_slice(&data[..remaining]);
-            self.truncated = true;
-            Err(io::Error::other("bounded writer limit reached"))
+        if data.is_empty() {
+            return Ok(0);
         }
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if remaining == 0 {
+            self.truncated = true;
+            return Err(io::Error::other("bounded writer limit reached"));
+        }
+        let n = data.len().min(remaining);
+        self.buf.extend_from_slice(&data[..n]);
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -816,12 +818,17 @@ fn redact_path_for_route(raw_path: &str, route_uri: Option<&str>) -> String {
     let Some(route_uri) = route_uri else {
         return scrub_secret_text(raw_path);
     };
-    let route_segments: Vec<&str> = route_uri.split('/').collect();
+    let route_segments: Vec<&str> = route_uri.split('/').filter(|s| !s.is_empty()).collect();
     let path_segments: Vec<&str> = raw_path.split('/').collect();
     let mut out = Vec::with_capacity(path_segments.len());
+    let mut route_idx = 0usize;
 
-    for (idx, seg) in path_segments.iter().enumerate() {
-        if let Some(route_seg) = route_segments.get(idx)
+    for seg in path_segments {
+        if seg.is_empty() {
+            out.push(Cow::Borrowed(""));
+            continue;
+        }
+        if let Some(route_seg) = route_segments.get(route_idx)
             && let Some((param_name, is_wildcard)) = parse_route_param_segment(route_seg)
             && is_sensitive_key(param_name)
         {
@@ -829,8 +836,10 @@ fn redact_path_for_route(raw_path: &str, route_uri: Option<&str>) -> String {
             if is_wildcard {
                 break;
             }
+            route_idx += 1;
             continue;
         }
+        route_idx += 1;
         out.push(Cow::Owned(scrub_secret_text(seg)));
     }
 
@@ -1166,7 +1175,8 @@ pub(crate) fn extract_inertia_from_html(html: &str) -> (Option<String>, Option<V
         };
         let rest = chars.as_str();
         let Some(attr_end) = rest.find(quote) else {
-            break;
+            cursor = after_eq;
+            continue;
         };
         let attr_val = &rest[..attr_end];
         let after_attr = &rest[attr_end + quote.len_utf8()..];
@@ -1191,7 +1201,9 @@ pub(crate) fn extract_inertia_from_html(html: &str) -> (Option<String>, Option<V
             }
         }
 
-        cursor = after_attr;
+        // Advance past only `data-page=` so a stray/unclosed quote in prose or code
+        // samples cannot swallow a legitimate `data-page="{...}"` later in the document.
+        cursor = after_eq;
     }
 
     (None, None)
@@ -1499,5 +1511,20 @@ mod tests {
         let preview = format_redacted_json_preview(&bytes).expect("bounded preview");
         assert!(preview.len() <= MAX_STRING_BYTES);
         assert!(preview.ends_with(TRUNCATED_SUFFIX));
+    }
+
+    #[test]
+    fn redacts_path_with_empty_segments_and_recovers_from_stray_data_page() {
+        assert_eq!(
+            redact_path_for_route(
+                "/password-reset//abc123def456/confirm",
+                Some("/password-reset/{token}/confirm")
+            ),
+            format!("/password-reset//{REDACTED}/confirm")
+        );
+
+        let html = r#"<pre>const bad = 'data-page="snippet</pre><div id="app" data-page="{&quot;component&quot;:&quot;Users/Index&quot;,&quot;props&quot;:{}}"></div>"#;
+        let (component, _) = extract_inertia_from_html(html);
+        assert_eq!(component.as_deref(), Some("Users/Index"));
     }
 }

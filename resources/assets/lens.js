@@ -189,7 +189,7 @@
     return "";
   }
 
-  function kvRows(entries, monoKey = false) {
+  function kvRowsHtml(entries, monoKey = false) {
     if (!entries.length) return '<tr><td colspan="2">—</td></tr>';
     return entries
       .map(
@@ -197,6 +197,13 @@
           `<tr><th class="${monoKey ? "mono" : ""}">${esc(k)}</th><td class="mono">${v}</td></tr>`,
       )
       .join("");
+  }
+
+  function kvRows(entries, monoKey = false) {
+    return kvRowsHtml(
+      entries.map(([k, v]) => [k, esc(v)]),
+      monoKey,
+    );
   }
 
   function headerRows(map) {
@@ -1173,7 +1180,7 @@
 
   function isExplainableSelect(rawSql, driver) {
     const sql = String(rawSql ?? "").trim();
-    if (!sql || sql.includes("… [truncated]")) return false;
+    if (!sql || sql.endsWith("… [truncated]")) return false;
     const dialect = normalizeSqlDriver(driver);
     const len = sql.length;
     const tokens = [];
@@ -1296,7 +1303,7 @@
 
   function renderObjectOrJson(val) {
     if (val && typeof val === "object" && !Array.isArray(val)) {
-      return `<table class="kv-table"><tbody>${kvRows(
+      return `<table class="kv-table"><tbody>${kvRowsHtml(
         Object.entries(val).map(([k, v]) => [k, renderValueCell(v)]),
         true,
       )}</tbody></table>`;
@@ -1894,7 +1901,7 @@
       <div class="route-actions">
         <button type="button" class="icon-btn ${state.showAllRoutes ? "active" : ""}" data-action="toggle-all-routes" aria-pressed="${state.showAllRoutes}">${state.showAllRoutes ? "Hide All Routes" : "Browse All Routes"}</button>
       </div>
-      <table class="kv-table"><tbody>${kvRows(rows)}</tbody></table>
+      <table class="kv-table"><tbody>${kvRowsHtml(rows)}</tbody></table>
       ${allRoutesSection}`;
   }
 
@@ -1944,7 +1951,7 @@
     const queryParamsHtml = queryEntries.length
       ? `<div class="req-section">
           <div class="section-title">Query Parameters</div>
-          <table class="kv-table"><tbody>${kvRows(
+          <table class="kv-table"><tbody>${kvRowsHtml(
             queryEntries.map(([k, v]) => [k, renderValueCell(v)]),
             true,
           )}</tbody></table>
@@ -1982,11 +1989,11 @@
       <div class="split">
         <div>
           <div class="section-title">Request Headers</div>
-          <table class="kv-table"><tbody>${kvRows(headerRows(data?.request_headers), true)}</tbody></table>
+          <table class="kv-table"><tbody>${kvRowsHtml(headerRows(data?.request_headers), true)}</tbody></table>
         </div>
         <div>
           <div class="section-title">Response Headers</div>
-          <table class="kv-table"><tbody>${kvRows(headerRows(data?.response_headers), true)}</tbody></table>
+          <table class="kv-table"><tbody>${kvRowsHtml(headerRows(data?.response_headers), true)}</tbody></table>
         </div>
       </div>`;
   }
@@ -3525,7 +3532,7 @@
       ${renderSessionCard("Old Input", data?.old_input)}
       <div class="req-section">
         <div class="section-title">Attributes</div>
-        <table class="kv-table"><tbody>${kvRows(
+        <table class="kv-table"><tbody>${kvRowsHtml(
           attrs.map(([k, v]) => [k, renderValueCell(v)]),
           true,
         )}</tbody></table>
@@ -3563,10 +3570,10 @@
       .map((item) => {
         const isSms = String(item?.kind || "mail").toLowerCase() === "sms";
         const addrRows = [
-          item?.from ? ["From", esc(item.from)] : null,
-          item?.to ? ["To", esc(item.to)] : null,
-          item?.cc ? ["CC", esc(item.cc)] : null,
-          item?.bcc ? ["BCC", esc(item.bcc)] : null,
+          item?.from ? ["From", item.from] : null,
+          item?.to ? ["To", item.to] : null,
+          item?.cc ? ["CC", item.cc] : null,
+          item?.bcc ? ["BCC", item.bcc] : null,
         ].filter(Boolean);
         const attCount = Number(item?.attachments) || 0;
 
@@ -3618,7 +3625,7 @@
     if (!entries.length) {
       return '<div class="empty">No Laravel Context values set during this request.</div>';
     }
-    return `<table class="kv-table"><tbody>${kvRows(
+    return `<table class="kv-table"><tbody>${kvRowsHtml(
       entries.map(([k, v]) => [k, renderValueCell(v)]),
       true,
     )}</tbody></table>`;

@@ -338,7 +338,7 @@ fn redact_refresh_header(raw: &str) -> String {
     };
     let trimmed = rest.trim_start();
     let leading_ws = &rest[..rest.len() - trimmed.len()];
-    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("url=") {
+    if starts_with_ascii_ignore_case(trimmed, "url=") {
         let prefix = &trimmed[..4];
         let val = trimmed[4..].trim();
         let redacted_val =
@@ -588,7 +588,7 @@ fn scrub_secret_text_inner(text: &str, url_depth: usize) -> String {
         }
 
         // 3. `Bearer <token>` / `Basic <token>` auth schemes.
-        if is_token_boundary(bytes, i)
+        if is_auth_scheme_boundary(bytes, i)
             && let Some((scheme_prefix, consumed)) = match_auth_scheme_secret(rest, &text[..i])
         {
             out.push_str(scheme_prefix);
@@ -647,6 +647,10 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
 
 fn is_token_boundary(bytes: &[u8], pos: usize) -> bool {
     pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_')
+}
+
+fn is_auth_scheme_boundary(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || !(bytes[pos - 1].is_ascii_alphabetic() || bytes[pos - 1] == b'_')
 }
 
 fn is_url_start_boundary(bytes: &[u8], pos: usize) -> bool {
@@ -1625,6 +1629,28 @@ mod tests {
         assert_eq!(
             scrub_secret_text("Auth mode: Basic\r\nNext line"),
             "Auth mode: Basic\r\nNext line"
+        );
+    }
+
+    #[test]
+    fn redact_refresh_header_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(redact_refresh_header("5; €€foo"), "5; €€foo");
+        assert_eq!(
+            redact_refresh_header("5; URL=https://example.test/cb?token=secret&ok=1"),
+            "5; URL=https://example.test/cb?token=[redacted]&ok=1"
+        );
+        // Digit-prefixed auth schemes are scrubbed while alphabetic words remain untouched.
+        assert_eq!(
+            scrub_secret_text("3Bearer dXNlcjpwYXNzOg=="),
+            format!("3Bearer {REDACTED}")
+        );
+        assert_eq!(
+            scrub_secret_text("2Basic dXNlcjpwYXNzOg=="),
+            format!("2Basic {REDACTED}")
+        );
+        assert_eq!(
+            scrub_secret_text("unbearer dXNlcjpwYXNzOg=="),
+            "unbearer dXNlcjpwYXNzOg=="
         );
     }
 }

@@ -452,8 +452,17 @@ fn ensure_safe_dir(dir: &Path) -> bool {
                     );
                     return false;
                 }
-                if meta.permissions().mode() & 0o077 != 0 {
-                    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+                let mode = meta.permissions().mode();
+                if mode & 0o077 != 0
+                    && let Err(err) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                    && mode & 0o022 != 0
+                {
+                    tracing::debug!(
+                        dir = %dir.display(),
+                        error = %err,
+                        "refusing to write to group/world-writable lens persistence directory"
+                    );
+                    return false;
                 }
             }
             return true;
@@ -737,7 +746,11 @@ fn prune_excess_files(dir: &Path, max_requests: usize, keep_path: &Path) {
     });
 
     let excess = files.len() - max_requests;
-    for (_, path) in files.into_iter().take(excess) {
+    for (_, path) in files
+        .into_iter()
+        .filter(|(_, path)| path.as_path() != keep_path)
+        .take(excess)
+    {
         if let Err(err) = fs::remove_file(&path)
             && err.kind() != ErrorKind::NotFound
         {
@@ -1245,5 +1258,20 @@ mod tests {
             secret_file.is_file(),
             "clear must refuse symlinked persistence directory"
         );
+    }
+
+    #[test]
+    fn prune_excess_files_keeps_just_saved_profile_even_if_clock_stepped_backwards() {
+        let tmp = TempDir::new("clock-backwards");
+        let persistence = DiskPersistence::new(tmp.path().to_path_buf(), 1);
+
+        persistence.save_profile(&make_profile("older-high-ts", 1_000_000));
+        persistence.flush();
+        persistence.save_profile(&make_profile("newer-low-ts", 999_990));
+        persistence.flush();
+
+        let loaded = persistence.load_profiles();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "newer-low-ts");
     }
 }
