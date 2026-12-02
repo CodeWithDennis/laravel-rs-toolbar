@@ -106,6 +106,7 @@ pub use crate::store::{
 };
 
 use crate::collector::{DynCollector, LogCaptureRegistration, default_collectors};
+use crate::logging::CaptureFlags;
 use crate::middleware::LensMiddleware;
 use crate::persistence::DiskPersistence;
 use crate::store::{StoreOptions, active_scope, default_authorizer};
@@ -333,11 +334,8 @@ impl ServiceProvider for LensServiceProvider {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
 struct LogCapturePlan {
-    capture_messages: bool,
-    capture_telemetry: bool,
-    capture_spans: bool,
+    capture: CaptureFlags,
     include_default_ignored: bool,
     ignored_targets: Vec<String>,
     primary_filter: Option<String>,
@@ -347,13 +345,15 @@ fn compute_log_capture_plan(
     settings: &LensConfig,
     log_capture: LogCaptureRegistration,
 ) -> Option<LogCapturePlan> {
-    let capture_messages = settings.capture_logs && log_capture.capture_messages;
-    let capture_telemetry = log_capture.capture_telemetry;
-    let capture_spans = log_capture
-        .capture_spans_override
-        .unwrap_or(settings.capture_spans && log_capture.capture_spans);
+    let capture = CaptureFlags {
+        messages: settings.capture_logs && log_capture.capture.messages,
+        telemetry: log_capture.capture.telemetry,
+        spans: log_capture
+            .capture_spans_override
+            .unwrap_or(settings.capture_spans && log_capture.capture.spans),
+    };
 
-    if !(capture_messages || capture_telemetry || capture_spans) {
+    if !capture.any() {
         return None;
     }
 
@@ -362,9 +362,7 @@ fn compute_log_capture_plan(
         .or_else(|| settings.log_level.clone());
 
     Some(LogCapturePlan {
-        capture_messages,
-        capture_telemetry,
-        capture_spans,
+        capture,
         include_default_ignored: log_capture.include_default_ignored,
         ignored_targets: log_capture.ignored_targets,
         primary_filter,
@@ -383,9 +381,9 @@ fn register_log_layer(
 
     let mut layer = store
         .log_layer()
-        .with_capture_messages(plan.capture_messages)
-        .with_capture_telemetry(plan.capture_telemetry)
-        .with_capture_spans(plan.capture_spans);
+        .with_capture_messages(plan.capture.messages)
+        .with_capture_telemetry(plan.capture.telemetry)
+        .with_capture_spans(plan.capture.spans);
     if !plan.include_default_ignored {
         layer = layer.without_default_ignored_targets();
     }
@@ -507,9 +505,9 @@ mod tests {
         let mut reg = LogCaptureRegistration::new();
         for collector in &provider.collectors {
             match collector.id().as_ref() {
-                "timeline" => reg.capture_spans = true,
-                "cache" | "http" | "mail" | "views" => reg.capture_telemetry = true,
-                "messages" => reg.capture_messages = true,
+                "timeline" => reg.capture.spans = true,
+                "cache" | "http" | "mail" | "views" => reg.capture.telemetry = true,
+                "messages" => reg.capture.messages = true,
                 _ => {}
             }
         }
@@ -523,35 +521,35 @@ mod tests {
         // 1. Default provider enables messages, telemetry, and spans.
         let default_plan =
             plan_for_provider(&LensServiceProvider::default(), &default_cfg).expect("default plan");
-        assert!(default_plan.capture_messages);
-        assert!(default_plan.capture_telemetry);
-        assert!(default_plan.capture_spans);
+        assert!(default_plan.capture.messages);
+        assert!(default_plan.capture.telemetry);
+        assert!(default_plan.capture.spans);
 
         // 2. LENS_CAPTURE_LOGS=false disables messages while preserving telemetry & spans.
         let no_logs_cfg = config_from_pairs(&[("LENS_CAPTURE_LOGS", "false")]);
         let no_logs_plan = plan_for_provider(&LensServiceProvider::default(), &no_logs_cfg)
             .expect("telemetry and spans still active");
-        assert!(!no_logs_plan.capture_messages);
-        assert!(no_logs_plan.capture_telemetry);
-        assert!(no_logs_plan.capture_spans);
+        assert!(!no_logs_plan.capture.messages);
+        assert!(no_logs_plan.capture.telemetry);
+        assert!(no_logs_plan.capture.spans);
 
         // 3. CacheCollector-only enables telemetry only.
         let cache_only = LensServiceProvider::empty().with_collector(CacheCollector::new());
         let cache_plan = plan_for_provider(&cache_only, &default_cfg).expect("cache telemetry");
-        assert!(!cache_plan.capture_messages);
-        assert!(cache_plan.capture_telemetry);
-        assert!(!cache_plan.capture_spans);
+        assert!(!cache_plan.capture.messages);
+        assert!(cache_plan.capture.telemetry);
+        assert!(!cache_plan.capture.spans);
 
         // 4. MessagesCollector::without_tracing() disables messages while keeping spans/telemetry.
         let mut without_tracing_reg = LogCaptureRegistration::new();
-        without_tracing_reg.capture_messages = false;
-        without_tracing_reg.capture_telemetry = true;
-        without_tracing_reg.capture_spans = true;
+        without_tracing_reg.capture.messages = false;
+        without_tracing_reg.capture.telemetry = true;
+        without_tracing_reg.capture.spans = true;
         let without_tracing_plan =
             compute_log_capture_plan(&default_cfg, without_tracing_reg).expect("plan");
-        assert!(!without_tracing_plan.capture_messages);
-        assert!(without_tracing_plan.capture_telemetry);
-        assert!(without_tracing_plan.capture_spans);
+        assert!(!without_tracing_plan.capture.messages);
+        assert!(without_tracing_plan.capture.telemetry);
+        assert!(without_tracing_plan.capture.spans);
 
         // And MessagesCollector::without_tracing() alone skips layer registration entirely.
         assert_eq!(
@@ -561,21 +559,21 @@ mod tests {
 
         // 5. MessagesCollector::with_capture_spans(false) overrides LENS_CAPTURE_SPANS=true.
         let mut spans_override_reg = LogCaptureRegistration::new();
-        spans_override_reg.capture_messages = true;
-        spans_override_reg.capture_spans = true;
+        spans_override_reg.capture.messages = true;
+        spans_override_reg.capture.spans = true;
         spans_override_reg.capture_spans_override = Some(false);
         let spans_override_plan =
             compute_log_capture_plan(&default_cfg, spans_override_reg).expect("plan");
-        assert!(spans_override_plan.capture_messages);
-        assert!(!spans_override_plan.capture_spans);
+        assert!(spans_override_plan.capture.messages);
+        assert!(!spans_override_plan.capture.spans);
 
         // 6. LENS_CAPTURE_SPANS=false disables spans while keeping messages and telemetry.
         let no_spans_cfg = config_from_pairs(&[("LENS_CAPTURE_SPANS", "false")]);
         let no_spans_plan = plan_for_provider(&LensServiceProvider::default(), &no_spans_cfg)
             .expect("messages and telemetry still active");
-        assert!(no_spans_plan.capture_messages);
-        assert!(no_spans_plan.capture_telemetry);
-        assert!(!no_spans_plan.capture_spans);
+        assert!(no_spans_plan.capture.messages);
+        assert!(no_spans_plan.capture.telemetry);
+        assert!(!no_spans_plan.capture.spans);
 
         // 7. LensServiceProvider::empty() registers no log layer at all.
         assert_eq!(

@@ -168,12 +168,27 @@ pub(crate) fn redact_json_map(map: Map<String, Value>) -> BTreeMap<String, Value
 }
 
 /// Reads all active `laravel::context` values, redacting sensitive entries and capping sizes.
-pub(crate) fn extract_redacted_context() -> BTreeMap<String, Value> {
+fn extract_redacted_context() -> BTreeMap<String, Value> {
     if laravel::context::Context::current().is_none() {
         return BTreeMap::new();
     }
     let map: Map<String, Value> = laravel::context::all().into_iter().collect();
     redact_json_map(map)
+}
+
+/// Reads all active `laravel::context` values, redacting sensitive entries, capping sizes,
+/// and formatting each value as a display string.
+pub(crate) fn extract_redacted_context_strings() -> BTreeMap<String, String> {
+    extract_redacted_context()
+        .into_iter()
+        .map(|(k, v)| {
+            let formatted = match v {
+                Value::String(s) => s,
+                other => cap_string(other.to_string()),
+            };
+            (k, formatted)
+        })
+        .collect()
 }
 
 #[cfg(test)]

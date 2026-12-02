@@ -27,6 +27,7 @@ use laravel::http::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::logging::CaptureFlags;
 use crate::store::{
     CapturedCacheEvent, CapturedException, CapturedHttpCall, CapturedMail, CapturedQuery,
     CapturedView, LensMessage, LensStore, RequestScope, RequestSummary, TimelineSpan, TracingSpan,
@@ -109,11 +110,8 @@ impl<T: Serialize + Send + Sync + 'static> Entry for T {}
 /// Internal accumulator populated by built-in collectors during [`Collector::register`] so
 /// [`crate::LensServiceProvider`] registers a single unified [`crate::LensLogLayer`] and
 /// [`crate::logging::LensTracingFilter`] after all collector hooks complete.
-#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct LogCaptureRegistration {
-    pub(crate) capture_messages: bool,
-    pub(crate) capture_telemetry: bool,
-    pub(crate) capture_spans: bool,
+    pub(crate) capture: CaptureFlags,
     pub(crate) capture_spans_override: Option<bool>,
     pub(crate) log_filter: Option<String>,
     pub(crate) ignored_targets: Vec<String>,
@@ -123,9 +121,7 @@ pub(crate) struct LogCaptureRegistration {
 impl LogCaptureRegistration {
     pub(crate) const fn new() -> Self {
         Self {
-            capture_messages: false,
-            capture_telemetry: false,
-            capture_spans: false,
+            capture: CaptureFlags::none(),
             capture_spans_override: None,
             log_filter: None,
             ignored_targets: Vec::new(),
@@ -190,7 +186,7 @@ impl<'a> RegisterContext<'a> {
         include_default_ignored: bool,
         capture_spans_override: Option<bool>,
     ) {
-        self.log_capture.capture_messages = capture_messages;
+        self.log_capture.capture.messages = capture_messages;
         if log_filter.is_some() {
             self.log_capture.log_filter = log_filter;
         }
@@ -204,11 +200,11 @@ impl<'a> RegisterContext<'a> {
     }
 
     pub(crate) const fn enable_telemetry_capture(&mut self) {
-        self.log_capture.capture_telemetry = true;
+        self.log_capture.capture.telemetry = true;
     }
 
     pub(crate) const fn enable_span_capture(&mut self) {
-        self.log_capture.capture_spans = true;
+        self.log_capture.capture.spans = true;
     }
 }
 

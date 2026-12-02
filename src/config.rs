@@ -11,6 +11,7 @@ pub(crate) const DEFAULT_SLOW_QUERY_MS: f64 = 50.0;
 /// Configuration section for `laravel-rust-lens`.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
+// Public flat configuration struct mapping directly to `LENS_*` environment toggles.
 #[allow(clippy::struct_excessive_bools)]
 pub struct LensConfig {
     /// Explicit override from `LENS_ENABLED`; `None` defaults to `APP_DEBUG && APP_ENV == local`.
