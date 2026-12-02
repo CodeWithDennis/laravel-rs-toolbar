@@ -749,6 +749,7 @@ async fn protects_endpoints_against_dns_rebinding_csrf_and_supports_custom_autho
     let unauthorized_html = app.get("/second").header("host", "evil.example:8000").await;
     unauthorized_html.assert_ok();
     assert!(!unauthorized_html.text().contains("data-laravel-rs-toolbar"));
+    assert!(unauthorized_html.header("x-toolbar-id").is_none());
 
     app.delete("/_toolbar/requests")
         .await
@@ -782,6 +783,28 @@ async fn protects_endpoints_against_dns_rebinding_csrf_and_supports_custom_autho
         .header("x-allow-toolbar", "yes")
         .await
         .assert_ok();
+
+    let denied_page = gated_app.get("/second").await;
+    denied_page.assert_ok();
+    assert!(denied_page.header("x-toolbar-id").is_none());
+    assert!(!denied_page.text().contains("data-laravel-rs-toolbar"));
+
+    let allowed_page = gated_app
+        .get("/second")
+        .header("x-allow-toolbar", "yes")
+        .await;
+    allowed_page.assert_ok();
+    assert!(allowed_page.header("x-toolbar-id").is_some());
+    assert!(allowed_page.text().contains("data-laravel-rs-toolbar"));
+
+    let allowed_xhr = gated_app
+        .get("/second")
+        .header("x-allow-toolbar", "yes")
+        .header("x-requested-with", "XMLHttpRequest")
+        .await;
+    allowed_xhr.assert_ok();
+    assert!(allowed_xhr.header("x-toolbar-id").is_some());
+    assert!(!allowed_xhr.text().contains("data-laravel-rs-toolbar"));
 }
 
 #[laravel::test]

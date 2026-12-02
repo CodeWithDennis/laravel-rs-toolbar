@@ -4495,3 +4495,191 @@ test("refresh replaces stale request history when server responds with reset: tr
   assert.equal(options.length, 1);
   assert.equal(options[0].value, "r2-1");
 });
+
+test("more-tabs and actions menus close visually when clicking in-place panel actions", async () => {
+  const statements = [
+    { sql: "SELECT * FROM users WHERE id = ?", driver: "sqlite", elapsed_ms: 1.2, bindings: [{ type_name: "i64", value: "1" }] },
+    { sql: "SELECT * FROM users WHERE id = ?", driver: "sqlite", elapsed_ms: 1.1, bindings: [{ type_name: "i64", value: "1" }] },
+  ];
+  const detail = {
+    id: "req-menu-sync",
+    method: "GET",
+    path: "/menu-sync",
+    status: 200,
+    duration_ms: 8,
+    collectors: [
+      { id: "queries", label: "Queries", badge: 2, data: { count: 2, statements } },
+      { id: "cache", label: "Cache", badge: 0, data: {} },
+    ],
+  };
+
+  const h = createToolbarHarness({
+    summaries: [
+      makeSummary("req-menu-sync", [
+        { id: "queries", label: "Queries", badge: 2 },
+        { id: "cache", label: "Cache", badge: 0 },
+      ]),
+    ],
+    details: { "req-menu-sync": detail },
+    initialTab: "queries",
+  });
+  await flushMicrotasks();
+
+  const actionsBtn = h.shadow.getElementById("actions-menu-btn");
+  const actionsMenu = h.shadow.getElementById("actions-menu");
+  const moreBtn = h.shadow.getElementById("more-tabs-btn");
+  const moreMenu = h.shadow.getElementById("more-tabs-menu");
+
+  // 1) Open actions menu, then click an in-place panel action (toggle-sql-pretty)
+  actionsBtn.click();
+  assert.equal(actionsMenu.hidden, false);
+  assert.equal(actionsBtn.getAttribute("aria-expanded"), "true");
+
+  const prettyBtn = h.panel.querySelector('[data-action="toggle-sql-pretty"]');
+  prettyBtn.click();
+  assert.equal(actionsMenu.hidden, true, "Actions menu must hide when clicking an in-place panel action");
+  assert.equal(actionsBtn.getAttribute("aria-expanded"), "false");
+
+  // Clicking the trigger once should re-open it (proving state and DOM are in sync)
+  actionsBtn.click();
+  assert.equal(actionsMenu.hidden, false);
+  assert.equal(actionsBtn.getAttribute("aria-expanded"), "true");
+
+  // 2) Open more-tabs menu, then click toggle-group (which toggles in-place without render())
+  moreBtn.click();
+  assert.equal(moreMenu.hidden, false);
+  assert.equal(moreBtn.getAttribute("aria-expanded"), "true");
+  assert.equal(actionsMenu.hidden, true);
+
+  const groupBtn = h.panel.querySelector('[data-action="toggle-group"]');
+  groupBtn.click();
+  assert.equal(moreMenu.hidden, true, "More-tabs menu must hide when clicking toggle-group");
+  assert.equal(moreBtn.getAttribute("aria-expanded"), "false");
+});
+
+test("SQLite/MySQL dialect rules do not parse Postgres $$ or ?|/?& operators", async () => {
+  const statements = [
+    {
+      sql: "SELECT ?|?",
+      driver: "sqlite",
+      elapsed_ms: 1,
+      bindings: [
+        { type_name: "i64", value: "1" },
+        { type_name: "i64", value: "2" },
+      ],
+    },
+    {
+      sql: "SELECT ?&?",
+      driver: "mysql",
+      elapsed_ms: 1,
+      bindings: [
+        { type_name: "i64", value: "3" },
+        { type_name: "i64", value: "4" },
+      ],
+    },
+    {
+      sql: "SELECT $$x$$ FROM users",
+      driver: "sqlite",
+      elapsed_ms: 1,
+      bindings: [],
+    },
+    {
+      sql: "SELECT $$ FROM users",
+      driver: "sqlite",
+      elapsed_ms: 1,
+      bindings: [],
+    },
+  ];
+  const detail = {
+    id: "req-dialect-rules",
+    method: "GET",
+    path: "/dialect",
+    status: 200,
+    duration_ms: 5,
+    collectors: [{ id: "queries", label: "Queries", data: { count: statements.length, statements } }],
+  };
+
+  const h = createToolbarHarness({
+    summaries: [makeSummary("req-dialect-rules", [{ id: "queries", label: "Queries" }])],
+    details: { "req-dialect-rules": detail },
+    meta: { explain_enabled: true },
+    initialTab: "queries",
+  });
+  await flushMicrotasks();
+
+  const copyRunnable = async (idx) => {
+    const btn = h.panel.querySelector(`[data-copy-runnable-idx="${idx}"]`);
+    assert.ok(btn, `missing copy-runnable button for idx ${idx}`);
+    btn.click();
+    await flushMicrotasks();
+    return h.copied.at(-1);
+  };
+
+  assert.equal(await copyRunnable(0), "SELECT 1|2");
+  assert.equal(await copyRunnable(1), "SELECT 3&4");
+
+  // SQLite $$x$$ must NOT be highlighted as a Postgres dollar-quoted string
+  const sqlBlocks = h.panel.querySelectorAll(".q-sql");
+  const sqliteDollarStrings = sqlBlocks[2].querySelectorAll(".sql-str");
+  assert.equal(sqliteDollarStrings.length, 0, "SQLite must not highlight $$...$$ as a string literal");
+
+  // And isExplainableSelect must accept unclosed $$ on SQLite (matching Rust),
+  // whereas Postgres dollar-quote parsing would treat it as an unclosed string literal.
+  const explainBtn3 = h.panel.querySelector('[data-action="explain-query"][data-q-idx="3"]');
+  assert.ok(explainBtn3, "SQLite query containing a single $$ should still be explainable");
+});
+
+test("unquoteRustDebugString preserves backslashes on unrecognized, malformed, or surrogate escapes", async () => {
+  const statements = [
+    {
+      sql: "SELECT ?, ?, ?, ?",
+      driver: "sqlite",
+      elapsed_ms: 1,
+      bindings: [
+        { type_name: "String", value: '"bad \\xZZ \\u{nothex} \\q"' },
+        { type_name: "String", value: '"\\u{d800}"' },
+        { type_name: "String", value: '"\\u{110000}"' },
+        { type_name: "String", value: '"\\u"' },
+      ],
+    },
+    {
+      sql: "SELECT ?",
+      driver: "mysql",
+      elapsed_ms: 1,
+      bindings: [{ type_name: "String", value: '"bad \\q"' }],
+    },
+  ];
+  const detail = {
+    id: "req-unquote-escapes",
+    method: "GET",
+    path: "/unquote",
+    status: 200,
+    duration_ms: 4,
+    collectors: [{ id: "queries", label: "Queries", data: { count: statements.length, statements } }],
+  };
+
+  const h = createToolbarHarness({
+    summaries: [makeSummary("req-unquote-escapes", [{ id: "queries", label: "Queries" }])],
+    details: { "req-unquote-escapes": detail },
+    initialTab: "queries",
+  });
+  await flushMicrotasks();
+
+  const btn0 = h.panel.querySelector('[data-copy-runnable-idx="0"]');
+  assert.ok(btn0);
+  btn0.click();
+  await flushMicrotasks();
+
+  assert.equal(
+    h.copied.at(-1),
+    "SELECT 'bad \\xZZ \\u{nothex} \\q', '\\u{d800}', '\\u{110000}', '\\u'",
+  );
+
+  const btn1 = h.panel.querySelector('[data-copy-runnable-idx="1"]');
+  assert.ok(btn1);
+  btn1.click();
+  await flushMicrotasks();
+
+  assert.equal(h.copied.at(-1), "SELECT 'bad \\\\q'");
+});
+

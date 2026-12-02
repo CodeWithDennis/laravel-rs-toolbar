@@ -43,6 +43,7 @@ struct RouteMeta {
 }
 
 struct InjectionPolicy {
+    is_authorized: bool,
     is_head: bool,
     allow_html_inject: bool,
     max_inspect_bytes: usize,
@@ -58,6 +59,7 @@ impl InjectionPolicy {
             .header("sec-fetch-dest")
             .is_some_and(|dest| !dest.eq_ignore_ascii_case("document"));
         Self {
+            is_authorized,
             is_head: *request.method() == Method::HEAD,
             allow_html_inject: is_authorized && !is_partial_or_xhr && !non_document_fetch,
             max_inspect_bytes,
@@ -501,7 +503,9 @@ async fn instrument_response(
     // Snapshot headers BEFORE Toolbar mutates them (injecting X-Toolbar-Id or stripping ETag/Content-Length).
     let response_headers = sanitize_headers(http_response.headers(), redacted_headers);
 
-    if let Ok(value) = HeaderValue::from_str(id) {
+    if policy.is_authorized
+        && let Ok(value) = HeaderValue::from_str(id)
+    {
         http_response.headers_mut().insert(TOOLBAR_HEADER, value);
     }
 

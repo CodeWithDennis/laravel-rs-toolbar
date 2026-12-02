@@ -749,7 +749,7 @@
 
     // Dollar-quoted string ($tag$...$tag$) or positional parameter ($1)
     if (ch === "$") {
-      if (dialect !== "mysql") {
+      if (dialect !== "mysql" && dialect !== "sqlite") {
         const tag = readSqlDollarTag(sql, i);
         if (tag) {
           const endIdx = sql.indexOf(tag, i + tag.length);
@@ -766,7 +766,7 @@
 
     // Postgres JSONB operators ?| and ?& must not be parsed as ? placeholders
     if (ch === "?") {
-      if (next === "|" || next === "&") {
+      if (dialect !== "mysql" && dialect !== "sqlite" && (next === "|" || next === "&")) {
         return { type: "op", end: i + 2 };
       }
       return { type: "qmark", end: i + 1 };
@@ -1046,7 +1046,7 @@
           out += String.fromCharCode(Number.parseInt(hex, 16));
           i += 4;
         } else {
-          out += escCh;
+          out += `\\${escCh}`;
           i += 2;
         }
       } else if (escCh === "u" && raw[i + 2] === "{") {
@@ -1055,17 +1055,17 @@
           const hex = raw.slice(i + 3, closeBrace);
           if (/^[0-9a-fA-F]{1,6}$/.test(hex)) {
             const cp = Number.parseInt(hex, 16);
-            if (cp <= 0x10ffff) {
+            if (cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
               out += String.fromCodePoint(cp);
               i = closeBrace + 1;
               continue;
             }
           }
         }
-        out += escCh;
+        out += `\\${escCh}`;
         i += 2;
       } else {
-        out += escCh;
+        out += `\\${escCh}`;
         i += 2;
       }
     }
@@ -4711,6 +4711,17 @@
     }
   }
 
+  function syncMenus() {
+    const hasMore = !el.moreTabsWrap.hidden;
+    if (!hasMore) state.moreTabsOpen = false;
+    el.moreTabsBtn.classList.toggle("active", state.moreTabsOpen);
+    el.moreTabsBtn.setAttribute("aria-expanded", String(state.moreTabsOpen));
+    el.moreTabsMenu.hidden = !hasMore || !state.moreTabsOpen;
+    el.actionsMenuBtn.classList.toggle("active", state.actionsMenuOpen || state.pinned);
+    el.actionsMenuBtn.setAttribute("aria-expanded", String(state.actionsMenuOpen));
+    el.actionsMenu.hidden = !state.actionsMenuOpen;
+  }
+
   function syncHostPosition() {
     host.style.cssText = state.minimized
       ? "position:fixed;left:12px;bottom:12px;z-index:2147483647;"
@@ -4833,17 +4844,11 @@
     }
     syncTabsOverflow();
 
-    if (!collapsedTabs.length) {
-      state.moreTabsOpen = false;
-    }
     el.moreTabsWrap.hidden = !collapsedTabs.length;
     el.moreTabsBtn.textContent = collapsedTabs.length ? `+${collapsedTabs.length}` : "";
-    el.moreTabsBtn.classList.toggle("active", state.moreTabsOpen);
-    el.moreTabsBtn.setAttribute("aria-expanded", String(state.moreTabsOpen));
     el.moreTabsBtn.title = collapsedTabs.length
       ? `${collapsedTabs.length} empty ${collapsedTabs.length === 1 ? "tab" : "tabs"}: ${collapsedTabs.map((c) => c.label).join(", ")}`
       : "";
-    el.moreTabsMenu.hidden = !collapsedTabs.length || !state.moreTabsOpen;
 
     const moreTabsHtml = collapsedTabs
       .map(
@@ -4914,9 +4919,7 @@
 
     el.selectWrap.hidden = !summary;
     el.select.hidden = !summary;
-    el.actionsMenuBtn.classList.toggle("active", state.actionsMenuOpen || state.pinned);
-    el.actionsMenuBtn.setAttribute("aria-expanded", String(state.actionsMenuOpen));
-    el.actionsMenu.hidden = !state.actionsMenuOpen;
+    syncMenus();
     el.actionsMenuSep.hidden = !summary;
     el.pinBtn.hidden = !summary;
     el.pinBtn.classList.toggle("active", state.pinned);
@@ -5127,8 +5130,16 @@
       render();
       return;
     }
-    if (!insideMore && state.moreTabsOpen) state.moreTabsOpen = false;
-    if (!insideActions && state.actionsMenuOpen) state.actionsMenuOpen = false;
+    let menusClosed = false;
+    if (!insideMore && state.moreTabsOpen) {
+      state.moreTabsOpen = false;
+      menusClosed = true;
+    }
+    if (!insideActions && state.actionsMenuOpen) {
+      state.actionsMenuOpen = false;
+      menusClosed = true;
+    }
+    if (menusClosed) syncMenus();
 
     if (action === "toggle-open") return toggleOpen();
     if (action === "minimize") return toggleMinimized(true, true);
