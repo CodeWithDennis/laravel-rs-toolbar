@@ -24,6 +24,8 @@ const MAX_EXPLAIN_BODY_BYTES: usize = 4 * 1024;
 struct SummariesPayload {
     requests: Vec<RequestSummaryItem>,
     meta: ToolbarMeta,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reset: bool,
 }
 
 #[derive(Serialize)]
@@ -191,9 +193,11 @@ pub(crate) async fn index(store: Inject<ToolbarStore>, request: Request) -> Resp
         })
         .map(ToOwned::to_owned);
 
+    let (requests, reset) = store.summaries_with_reset(after.as_deref());
     let payload = SummariesPayload {
-        requests: store.summaries(after.as_deref()),
+        requests,
         meta: store.meta(),
+        reset,
     };
 
     no_store(Json(payload).into_response())

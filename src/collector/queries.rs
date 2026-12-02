@@ -310,9 +310,8 @@ pub(crate) async fn explain_query(
 
 fn bind_typed_null<'c>(query: AnyQuery<'c>, base_type: &str) -> AnyQuery<'c> {
     match base_type {
-        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" => {
-            query.bind(Option::<i64>::None)
-        }
+        "i8" | "i16" | "i32" | "i64" | "i128" | "u8" | "u16" | "u32" | "u64" | "u128" | "isize"
+        | "usize" => query.bind(Option::<i64>::None),
         "f32" | "f64" => query.bind(Option::<f64>::None),
         "bool" => query.bind(Option::<bool>::None),
         _ => query.bind(Option::<String>::None),
@@ -340,7 +339,8 @@ fn bind_captured_params<'c>(
         };
 
         query = match base_type {
-            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" => {
+            "i8" | "i16" | "i32" | "i64" | "i128" | "u8" | "u16" | "u32" | "u64" | "u128"
+            | "isize" | "usize" => {
                 if let Ok(n) = value_str.parse::<i64>() {
                     query.bind(n)
                 } else {
@@ -421,13 +421,101 @@ fn strip_option_type(ty: &str) -> Option<&str> {
 }
 
 fn unquote_debug_string(raw: &str) -> String {
-    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        if let Ok(parsed) = serde_json::from_str::<String>(raw) {
-            return parsed;
-        }
-        return raw[1..raw.len() - 1].to_owned();
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return raw.to_owned();
+    };
+    if !inner.contains('\\') {
+        return inner.to_owned();
     }
-    raw.to_owned()
+
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            out.push('\\');
+            break;
+        };
+        match esc {
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '0' => out.push('\0'),
+            'x' => {
+                if let Some(decoded) = parse_debug_hex_escape(&mut chars) {
+                    out.push(decoded);
+                } else {
+                    out.push_str("\\x");
+                }
+            }
+            'u' => {
+                if let Some(decoded) = parse_debug_unicode_escape(&mut chars) {
+                    out.push(decoded);
+                } else {
+                    out.push_str("\\u");
+                }
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+fn parse_debug_hex_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<char> {
+    let mut clone = chars.clone();
+    let h1 = clone.next()?;
+    let h2 = clone.next()?;
+    if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
+        return None;
+    }
+    let hex = [h1 as u8, h2 as u8];
+    let hex_str = std::str::from_utf8(&hex).ok()?;
+    let byte = u8::from_str_radix(hex_str, 16).ok()?;
+    chars.next();
+    chars.next();
+    Some(char::from(byte))
+}
+
+fn parse_debug_unicode_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<char> {
+    if chars.peek() != Some(&'{') {
+        return None;
+    }
+    let mut clone = chars.clone();
+    clone.next(); // '{'
+    let mut hex = String::new();
+    let mut closed = false;
+    for c in clone.by_ref() {
+        if c == '}' {
+            closed = true;
+            break;
+        }
+        if hex.len() >= 6 || !c.is_ascii_hexdigit() {
+            return None;
+        }
+        hex.push(c);
+    }
+    if !closed || hex.is_empty() {
+        return None;
+    }
+    let code = u32::from_str_radix(&hex, 16).ok()?;
+    let decoded = char::from_u32(code)?;
+    chars.next(); // '{'
+    for _ in 0..hex.len() {
+        chars.next();
+    }
+    chars.next(); // '}'
+    Some(decoded)
 }
 
 fn decode_explain_row(row: &AnyRow, column_count: usize) -> Vec<Value> {
@@ -705,6 +793,14 @@ mod tests {
         assert_eq!(
             unquote_debug_string("\"hello \\\"world\\\"\""),
             "hello \"world\""
+        );
+        assert_eq!(
+            unquote_debug_string("\"O\\'Brien\\n\\r\\t\\0\\x1a\\u{1f600}\\\\\""),
+            "O'Brien\n\r\t\0\x1a\u{1f600}\\"
+        );
+        assert_eq!(
+            unquote_debug_string("\"bad \\xZZ \\u{nothex} \\q\""),
+            "bad \\xZZ \\u{nothex} \\q"
         );
         assert_eq!(unquote_debug_string("plain"), "plain");
     }

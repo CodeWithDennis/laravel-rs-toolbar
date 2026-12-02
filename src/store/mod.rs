@@ -563,12 +563,38 @@ impl ToolbarStore {
 
     /// Returns lightweight summaries, newest first, optionally stopping at `after_id`.
     pub fn summaries(&self, after_id: Option<&str>) -> Vec<RequestSummaryItem> {
+        self.summaries_with_reset(after_id).0
+    }
+
+    /// Returns lightweight summaries newer than `after_id` plus `reset = true` when
+    /// `after_id` was provided but is no longer present in the store (for example
+    /// after a server restart, cross-tab clear, or ring-buffer eviction).
+    pub(crate) fn summaries_with_reset(
+        &self,
+        after_id: Option<&str>,
+    ) -> (Vec<RequestSummaryItem>, bool) {
         let profiles = read_lock(&self.profiles);
-        profiles
-            .iter()
-            .take_while(|stored| after_id.is_none_or(|cursor| stored.profile.id != cursor))
-            .map(|stored| stored.profile.to_summary())
-            .collect()
+        let Some(cursor) = after_id else {
+            return (
+                profiles
+                    .iter()
+                    .map(|stored| stored.profile.to_summary())
+                    .collect(),
+                false,
+            );
+        };
+
+        let mut items = Vec::new();
+        let mut found_cursor = false;
+        for stored in profiles.iter() {
+            if stored.profile.id == cursor {
+                found_cursor = true;
+                break;
+            }
+            items.push(stored.profile.to_summary());
+        }
+
+        (items, !found_cursor)
     }
 
     /// Looks up a single stored profile by its request ID.

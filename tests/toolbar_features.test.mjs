@@ -24,6 +24,7 @@ function createToolbarHarness({
   routesHandler = null,
   explainHandler = null,
   detailHandler = null,
+  requestsHandler = null,
   clearHandler = null,
   extraFetchHandler = null,
   endpoint = "/_toolbar",
@@ -49,6 +50,7 @@ function createToolbarHarness({
   const revokedUrls = [];
   const pendingTimers = [];
   const consoleErrors = [];
+  const windowListeners = new Map();
   let nextTimerId = 1;
   let shouldFailCopy = clipboardShouldFail;
 
@@ -127,6 +129,7 @@ function createToolbarHarness({
     }
 
     if (url.startsWith(`${apiBase}/requests`)) {
+      if (requestsHandler) return requestsHandler(url, init);
       return {
         ok: true,
         status: 200,
@@ -193,9 +196,16 @@ function createToolbarHarness({
     MutationObserver: MockMutationObserver,
     innerHeight: 900,
     innerWidth: 1280,
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent() {},
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(evt) {
+      for (const fn of windowListeners.get(evt?.type) || []) fn(evt);
+    },
     CustomEvent: class {
       constructor(type, init = {}) {
         this.type = type;
@@ -4277,4 +4287,211 @@ test("Timeline truncation badge sums all 8 truncation counters including cache, 
   });
   await flushMicrotasks();
   assert.match(hNew4.panel.textContent, /\b10 truncated\b/);
+});
+
+test("Views tab prefers server-computed inertia.payload_bytes over re-stringified redacted JSON", async () => {
+  const detail = {
+    id: "req-inertia-bytes",
+    method: "GET",
+    path: "/dashboard",
+    status: 200,
+    duration_ms: 15,
+    collectors: [
+      {
+        id: "views",
+        label: "Views",
+        data: {
+          count: 1,
+          inertia_component: "Dashboard/Index",
+          inertia: {
+            component: "Dashboard/Index",
+            payload_bytes: 20480,
+            props: { secret: "[redacted]" },
+          },
+          renders: [],
+        },
+      },
+    ],
+  };
+
+  const h = createToolbarHarness({
+    summaries: [makeSummary("req-inertia-bytes", [{ id: "views", label: "Views" }])],
+    details: { "req-inertia-bytes": detail },
+    initialTab: "views",
+  });
+  await flushMicrotasks();
+
+  assert.match(h.panel.textContent, /20\.0\s*KB/);
+});
+
+test("isExplainableSelect stays in sync with Rust EXPLAIN guard for forbidden keywords, REPLACE, executable comments, and unclosed/ambiguous quotes", async () => {
+  const statements = [
+    // Allowed: REPLACE() used as a SQL function call
+    {
+      sql: "SELECT REPLACE(name, 'a', 'b') FROM users",
+      driver: "sqlite",
+      elapsed_ms: 1,
+      bindings: [],
+    },
+    // Rejected: forbidden keywords synced with Rust
+    { sql: "SELECT 1 FROM users WHERE x = set", driver: "sqlite", elapsed_ms: 1, bindings: [] },
+    { sql: "CALL my_proc()", driver: "mysql", elapsed_ms: 1, bindings: [] },
+    { sql: "EXPLAIN SELECT 1", driver: "sqlite", elapsed_ms: 1, bindings: [] },
+    {
+      sql: "WITH cte AS (SELECT 1) REPLACE INTO users VALUES (1)",
+      driver: "mysql",
+      elapsed_ms: 1,
+      bindings: [],
+    },
+    // Rejected: MySQL/MariaDB conditional executable comments
+    {
+      sql: "SELECT /*!50000 1 */ FROM users",
+      driver: "mysql",
+      elapsed_ms: 1,
+      bindings: [],
+    },
+    {
+      sql: "SELECT /*M!100001 1 */ FROM users",
+      driver: "mysql",
+      elapsed_ms: 1,
+      bindings: [],
+    },
+    {
+      sql: "SELECT /*m!100001 1 */ FROM users",
+      driver: "mysql",
+      elapsed_ms: 1,
+      bindings: [],
+    },
+    // Rejected: unclosed string and unclosed block comment
+    { sql: "SELECT 'unterminated FROM users", driver: "sqlite", elapsed_ms: 1, bindings: [] },
+    { sql: "SELECT /* unterminated", driver: "sqlite", elapsed_ms: 1, bindings: [] },
+    // Rejected: ambiguous backslash-escaped single quote in MySQL and unknown/generic driver
+    {
+      sql: "SELECT * FROM users WHERE name = 'O\\'Brien'",
+      driver: "mysql",
+      elapsed_ms: 1,
+      bindings: [],
+    },
+    {
+      sql: "SELECT 'a\\' OR 1=1 -- ' FROM users",
+      driver: "",
+      elapsed_ms: 1,
+      bindings: [],
+    },
+  ];
+
+  const detail = {
+    id: "req-explain-sync",
+    method: "GET",
+    path: "/explain-sync",
+    status: 200,
+    duration_ms: 10,
+    collectors: [
+      {
+        id: "queries",
+        label: "Queries",
+        data: { count: statements.length, statements },
+      },
+    ],
+  };
+
+  const h = createToolbarHarness({
+    summaries: [makeSummary("req-explain-sync", [{ id: "queries", label: "Queries" }])],
+    details: { "req-explain-sync": detail },
+    meta: { explain_enabled: true },
+    initialTab: "queries",
+  });
+  await flushMicrotasks();
+
+  const explainButtons = h.panel.querySelectorAll('[data-action="explain-query"]');
+  assert.equal(
+    explainButtons.length,
+    1,
+    "Only the safe SELECT REPLACE(...) statement should get an Explain button",
+  );
+  assert.equal(explainButtons[0].getAttribute("data-q-idx"), "0");
+});
+
+test("refresh replaces stale request history when server responds with reset: true", async () => {
+  let phase = 0;
+  const oldSummary = makeSummary("r1-1", [{ id: "queries", label: "Queries" }], { path: "/old" });
+  const newSummary = makeSummary("r2-1", [{ id: "queries", label: "Queries" }], { path: "/new" });
+  const details = {
+    "r1-1": {
+      id: "r1-1",
+      method: "GET",
+      path: "/old",
+      status: 200,
+      duration_ms: 5,
+      collectors: [],
+    },
+    "r2-1": {
+      id: "r2-1",
+      method: "GET",
+      path: "/new",
+      status: 200,
+      duration_ms: 5,
+      collectors: [],
+    },
+  };
+
+  const h = createToolbarHarness({
+    summaries: [oldSummary],
+    details,
+    requestsHandler: async (url) => {
+      if (phase === 0) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { requests: [oldSummary] };
+          },
+        };
+      }
+      if (phase === 1) {
+        assert.match(url, /\?after=r1-1$/);
+        // Simulate cross-tab clear: server returns empty list + reset: true
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { requests: [], reset: true };
+          },
+        };
+      }
+      // Simulate new server session after restart
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { requests: [newSummary], reset: true };
+        },
+      };
+    },
+  });
+  await flushMicrotasks();
+
+  const select = h.shadow.getElementById("req-select");
+  assert.equal(select.querySelectorAll("option").length, 1);
+  assert.equal(select.querySelectorAll("option")[0].value, "r1-1");
+
+  // Trigger a poll refresh after cross-tab clear
+  phase = 1;
+  h.sandbox.dispatchEvent({ type: "pageshow", persisted: true });
+  await flushMicrotasks();
+  assert.equal(
+    select.hidden,
+    true,
+    "Request dropdown should hide when server returns reset: true with empty list",
+  );
+  assert.match(h.panel.textContent, /No requests captured yet/);
+
+  // Trigger a poll refresh after server restart
+  phase = 2;
+  h.sandbox.dispatchEvent({ type: "pageshow", persisted: true });
+  await flushMicrotasks();
+  const options = select.querySelectorAll("option");
+  assert.equal(select.hidden, false);
+  assert.equal(options.length, 1);
+  assert.equal(options[0].value, "r2-1");
 });
