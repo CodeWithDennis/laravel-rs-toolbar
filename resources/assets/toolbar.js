@@ -83,6 +83,11 @@
   const AI_REPORT_MAX_SLOWEST_QUERIES = 5;
   const AI_REPORT_MAX_HTTP_CALLS = 10;
   const AI_REPORT_MAX_MESSAGES = 15;
+  const AI_REPORT_MAX_SPANS = 5;
+  const AI_REPORT_MAX_JSON_CHARS = 1500;
+  const AI_REPORT_MAX_EXPLAIN_ROWS = 30;
+  const AI_REPORT_MAX_REDIRECT_CHAIN = 5;
+  const AI_REPORT_MAX_TIMELINE_EVENTS = 10;
   const OPTIONAL_TABS = new Set([
     "exceptions",
     "views",
@@ -1630,7 +1635,10 @@
                 : '<span class="badge ok">No full scan warnings</span>'
             }
           </div>
-          <button type="button" class="copy-btn" data-action="close-explain" data-explain-key="${esc(key)}" aria-label="Close EXPLAIN">×</button>
+          <div class="explain-head-actions">
+            <button type="button" class="copy-btn" data-action="copy-explain-ai" data-q-idx="${idx}" title="Copy SQL and EXPLAIN plan for AI" aria-live="polite">Copy AI</button>
+            <button type="button" class="copy-btn" data-action="close-explain" data-explain-key="${esc(key)}" aria-label="Close EXPLAIN">×</button>
+          </div>
         </div>
         ${warningsHtml}
         ${noteHtml}
@@ -1718,6 +1726,10 @@
       Array.isArray(q?.bindings) && q.bindings.length > 0
         ? `<button type="button" class="copy-btn" data-copy-runnable-idx="${idx}" title="Copy runnable SQL with bindings interpolated" aria-live="polite">Copy SQL+</button>`
         : "";
+    const copySlowAiBtn = (idx, slow) =>
+      slow
+        ? `<button type="button" class="copy-btn" data-action="copy-query-ai" data-q-idx="${idx}" title="Copy slow query diagnostic context for AI" aria-live="polite">Copy AI</button>`
+        : "";
     const explainBtn = (q, idx) => {
       if (!explainAllowed || !isExplainableSelect(q?.sql, q?.driver)) return "";
       const entry = requestId ? state.explains.get(`${requestId}:${idx}`) : null;
@@ -1741,6 +1753,7 @@
                 ${connDriver ? `<span class="badge">${connDriver}</span>` : ""}
                 <span class="badge mono">${formatMs(elapsed(q))}</span>
                 ${explainBtn(q, idx)}
+                ${copySlowAiBtn(idx, slow)}
                 ${copyRunnableBtn(q, idx)}
                 ${copyBtn(q, idx)}
               </div>
@@ -1820,7 +1833,7 @@
             </button>
             <div class="q-runs"${open ? "" : " inert"}><div class="q-runs-clip"><div class="q-runs-panel">
               ${runs.map((run) => renderRun(run, sameLocation, maxMs, isN1)).join("")}
-              <div class="q-runs-foot"><span class="q-run-note">${footLeft}</span><div class="q-runs-actions">${explainBtn(firstRun.q, firstRun.idx)}${copyRunnableBtn(firstRun.q, firstRun.idx)}${copyBtn(firstRun.q, firstRun.idx)}</div></div>
+              <div class="q-runs-foot"><span class="q-run-note">${footLeft}</span><div class="q-runs-actions">${explainBtn(firstRun.q, firstRun.idx)}<button type="button" class="copy-btn" data-action="copy-group-ai" data-q-idx="${firstRun.idx}" data-group-kind="${isN1 ? "n1" : "dup"}" title="Copy ${isN1 ? "N+1" : "duplicate"} query group for AI" aria-live="polite">Copy AI</button>${copyRunnableBtn(firstRun.q, firstRun.idx)}${copyBtn(firstRun.q, firstRun.idx)}</div></div>
               ${renderExplainBox(requestId, firstRun.idx)}
             </div></div></div>
           </div>`;
@@ -2033,11 +2046,13 @@
     const redirectFromHtml = data?.redirect_from
       ? `<div class="redirect-banner">
           <span>← Redirected from <strong class="mono">${esc(data.redirect_from_label || data.redirect_from)}</strong></span>
-          ${
-            redirectInHistory
-              ? `<button type="button" class="copy-btn" data-action="select-request" data-id="${esc(data.redirect_from)}">Inspect redirect</button>`
-              : '<button type="button" class="copy-btn" disabled title="Redirect request is no longer in history">Inspect redirect</button>'
-          }
+          <div class="redirect-actions">
+            ${
+              redirectInHistory
+                ? `<button type="button" class="copy-btn" data-action="select-request" data-id="${esc(data.redirect_from)}">Inspect redirect</button><button type="button" class="copy-btn" data-action="copy-chain-ai" title="Copy redirect chain diagnostic report for AI" aria-live="polite">Copy Chain AI</button>`
+                : '<button type="button" class="copy-btn" disabled title="Redirect request is no longer in history">Inspect redirect</button>'
+            }
+          </div>
         </div>`
       : "";
     const redirectToHtml = data?.redirect_to
@@ -2048,16 +2063,17 @@
 
     const respBytes = Number(data?.response_bytes) || 0;
     const respType = data?.response_content_type || "";
-    const metaBarHtml =
-      respBytes > 0 || respType
-        ? `<div class="q-summary">
+    const metaBarHtml = `<div class="q-summary">
             <div class="q-summary-left">
               ${respBytes > 0 ? `<span>Response Size: <strong class="mono">${esc(formatBytes(respBytes))}</strong></span>` : ""}
               ${respBytes > 0 && respType ? '<span class="sep">·</span>' : ""}
               ${respType ? `<span>Content-Type: <strong class="mono">${esc(respType)}</strong></span>` : ""}
+              ${!respBytes && !respType ? '<span class="muted">HTTP Request</span>' : ""}
             </div>
-          </div>`
-        : "";
+            <div class="q-summary-right">
+              <button type="button" class="copy-btn" data-action="copy-curl" title="Copy redacted cURL command" aria-live="polite">Copy cURL</button>
+            </div>
+          </div>`;
 
     const queryEntries = queryParamEntries(data?.query_params);
     const queryParamsHtml = queryEntries.length
@@ -3240,10 +3256,11 @@
           ${renderTruncatedBadge(truncTotal, true)}
         </div>
         ${
-          allEvents.length > 0
+          allEvents.length > 0 || rawTotal > 0
             ? `<div class="tl-controls">
                 ${validFilters.size > 2 ? `<div class="seg-group" role="group" aria-label="Filter timeline">${filterBtns}</div>` : ""}
                 ${allEvents.length > 1 ? `<div class="seg-group" role="group" aria-label="Sort timeline">${sortBtns}</div>` : ""}
+                <button type="button" class="copy-btn" data-action="copy-timeline-ai" title="Copy timeline bottleneck breakdown for AI" aria-live="polite">Copy AI</button>
               </div>`
             : ""
         }
@@ -3266,7 +3283,7 @@
       return '<div class="empty">No exceptions captured during this request.</div>';
     }
     const cardsHtml = items
-      .map((item) => {
+      .map((item, idx) => {
         const chain = Array.isArray(item?.chain) ? item.chain : [];
         const chainHtml = chain.length
           ? `<details class="toolbar-details" open>
@@ -3281,6 +3298,7 @@
               <span class="exc-type mono">${esc(item?.error_type || "Error")}</span>
               <div class="q-meta">
                 ${typeof item?.offset_ms === "number" ? `<span class="badge mono">+${formatMs(item.offset_ms)}</span>` : ""}
+                <button type="button" class="copy-btn" data-action="copy-exception-ai" data-exc-idx="${idx}" title="Copy crash diagnostic context for AI" aria-live="polite">Copy AI</button>
               </div>
             </div>
             <div class="exc-msg">${esc(item?.message || "(no message)")}</div>
@@ -3543,10 +3561,16 @@
       return '<div class="empty">No session active for this request.</div>';
     }
 
-    const renderSessionCard = (title, value, extraClass = "") => {
+    const renderSessionCard = (title, value, extraClass = "", actionHtml = "") => {
       if (isEmptyValue(value)) return "";
-      return `<div class="session-card ${extraClass}"><div class="section-title">${esc(title)}</div>${renderObjectOrJson(value)}</div>`;
+      const head = actionHtml
+        ? `<div class="session-card-head"><div class="section-title">${esc(title)}</div>${actionHtml}</div>`
+        : `<div class="section-title">${esc(title)}</div>`;
+      return `<div class="session-card ${extraClass}">${head}${renderObjectOrJson(value)}</div>`;
     };
+
+    const validationCopyBtn =
+      '<button type="button" class="copy-btn" data-action="copy-validation-ai" title="Copy validation errors and input for AI" aria-live="polite">Copy AI</button>';
 
     return `
       <div class="q-summary">
@@ -3556,7 +3580,7 @@
           <span><strong>${esc(attrs.length)}</strong> ${attrs.length === 1 ? "attribute" : "attributes"}</span>
         </div>
       </div>
-      ${renderSessionCard("Validation Errors", data?.errors, "session-err")}
+      ${renderSessionCard("Validation Errors", data?.errors, "session-err", validationCopyBtn)}
       ${renderSessionCard("Flash Data", data?.flash, "session-info")}
       ${renderSessionCard("Old Input", data?.old_input)}
       ${renderSection("Attributes", renderValueKvTable(attrs))}`;
@@ -3773,6 +3797,14 @@
     .icon-btn:hover { background: var(--toolbar-bg-hover); color: var(--toolbar-fg); }
     .icon-btn.active { background: var(--toolbar-bg-hover); color: var(--toolbar-fg); }
     .icon-btn.active::after { content: ""; position: absolute; top: 3px; right: 3px; width: 5px; height: 5px; border-radius: 999px; background: var(--toolbar-accent); pointer-events: none; }
+    .ai-bar-btn { width: 24px; padding: 0; }
+    .ai-bar-btn .ai-icon-ok, .ai-bar-btn .ai-icon-err { display: none; }
+    .ai-bar-btn.copy-ok { color: var(--toolbar-ok-fg); border-color: var(--toolbar-ok-fg); }
+    .ai-bar-btn.copy-ok .ai-icon-default { display: none; }
+    .ai-bar-btn.copy-ok .ai-icon-ok { display: block; }
+    .ai-bar-btn.copy-err { color: var(--toolbar-err-fg); border-color: var(--toolbar-err-fg); }
+    .ai-bar-btn.copy-err .ai-icon-default { display: none; }
+    .ai-bar-btn.copy-err .ai-icon-err { display: block; }
     .panel { overflow: auto; overscroll-behavior: contain; padding: 10px 12px; background: var(--toolbar-bg); max-height: calc(100dvh - 44px); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
     .empty { color: var(--toolbar-fg-muted); padding: 20px 8px; text-align: center; }
@@ -4000,6 +4032,7 @@
     .explain-err { border-color: var(--toolbar-err-fg); background: var(--toolbar-err-bg); }
     .explain-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .explain-head-left { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .explain-head-actions { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
     .explain-title { font-weight: 600; font-size: 11px; color: var(--toolbar-fg); text-transform: uppercase; letter-spacing: 0.04em; }
     .explain-msg { color: var(--toolbar-err-fg); font-size: 11.5px; }
     .explain-warnings { display: flex; flex-direction: column; gap: 4px; }
@@ -4015,6 +4048,7 @@
     .route-current td { background: var(--toolbar-accent-bg); }
     .chip-list { display: flex; flex-wrap: wrap; gap: 4px; }
     .redirect-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; margin-bottom: 8px; border-radius: 7px; border: 1px solid var(--toolbar-info-fg); background: var(--toolbar-info-bg); color: var(--toolbar-info-fg); }
+    .redirect-actions { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
     .redirect-out { border-color: var(--toolbar-warn-fg); background: var(--toolbar-warn-bg); color: var(--toolbar-warn-fg); }
     .req-section { margin-bottom: 12px; }
     .exc-card { border-color: var(--toolbar-err-fg); }
@@ -4029,6 +4063,8 @@
     .details-err { border-color: var(--toolbar-err-fg); background: var(--toolbar-err-bg); }
     .details-body { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--toolbar-border); max-height: 280px; overflow: auto; }
     .session-card { border: 1px solid var(--toolbar-border); border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; background: var(--toolbar-bg-bar); }
+    .session-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+    .session-card-head .section-title { margin-bottom: 0; }
     .session-err { border-color: var(--toolbar-err-fg); background: var(--toolbar-err-bg); }
     .session-info { border-color: var(--toolbar-info-fg); background: var(--toolbar-info-bg); }
     .http-err { margin-top: 6px; padding: 6px 8px; font-size: 11px; }
@@ -4092,11 +4128,14 @@
             <select class="select mono" id="req-select" aria-label="Select captured request" hidden></select>
             <svg class="select-chevron" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg>
           </span>
+          <button type="button" class="icon-btn ai-bar-btn" id="bar-copy-ai-btn" data-action="copy-ai" title="Copy AI diagnostic report (Alt+Shift+C)" aria-label="Copy AI diagnostic report" aria-live="polite" hidden><svg class="ai-icon-default" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.75 9.7 6.3 14.25 8 9.7 9.7 8 14.25 6.3 9.7 1.75 8 6.3 6.3Z"/></svg><svg class="ai-icon-ok" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.25 8.5 6.5 11.75 12.75 4.75"/></svg><svg class="ai-icon-err" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg></button>
           <div class="bar-menu-wrap" id="actions-menu-wrap">
-            <button type="button" class="icon-btn" id="actions-menu-btn" data-action="toggle-actions-menu" title="More actions (Pin, Copy AI, JSON, Clear)" aria-label="More actions" aria-haspopup="menu" aria-expanded="false" aria-controls="actions-menu">⋯</button>
+            <button type="button" class="icon-btn" id="actions-menu-btn" data-action="toggle-actions-menu" title="More actions (Pin, Copy AI, Diff, JSON, Clear)" aria-label="More actions" aria-haspopup="menu" aria-expanded="false" aria-controls="actions-menu">⋯</button>
             <div class="bar-menu actions-menu" id="actions-menu" role="menu" aria-label="Request actions" hidden>
               <button type="button" class="bar-menu-item" id="pin-btn" role="menuitemcheckbox" data-action="toggle-pin" title="Pin selected request (pause auto-follow)" aria-label="Pin selected request" aria-checked="false" aria-pressed="false" hidden>Pin</button>
-              <button type="button" class="bar-menu-item" id="copy-ai-btn" role="menuitem" data-action="copy-ai" title="Copy Markdown diagnostic report for AI / GitHub issues" aria-live="polite" hidden>Copy AI</button>
+              <button type="button" class="bar-menu-item" id="copy-ai-btn" role="menuitem" data-action="copy-ai" title="Copy Markdown diagnostic report for AI / GitHub issues (Alt+Shift+C)" aria-live="polite" hidden>Copy AI</button>
+              <button type="button" class="bar-menu-item" id="copy-chain-ai-btn" role="menuitem" data-action="copy-chain-ai" title="Copy redirect chain diagnostic report for AI" aria-live="polite" hidden>Copy Redirect Chain</button>
+              <button type="button" class="bar-menu-item" id="copy-diff-ai-btn" role="menuitem" data-action="copy-diff-ai" title="Copy before/after diff against previous request to this route" aria-live="polite" hidden>Copy Diff vs prev</button>
               <button type="button" class="bar-menu-item" id="export-json-btn" role="menuitem" data-action="export-json" title="Download request profile as JSON" hidden>JSON</button>
               <div class="bar-menu-sep" id="actions-menu-sep" role="separator" hidden></div>
               <button type="button" class="bar-menu-item danger" role="menuitem" data-action="clear" title="Clear request history">Clear</button>
@@ -4129,7 +4168,10 @@
     actionsMenu: shadow.getElementById("actions-menu"),
     actionsMenuSep: shadow.getElementById("actions-menu-sep"),
     pinBtn: shadow.getElementById("pin-btn"),
+    barCopyAiBtn: shadow.getElementById("bar-copy-ai-btn"),
     copyAiBtn: shadow.getElementById("copy-ai-btn"),
+    copyChainAiBtn: shadow.getElementById("copy-chain-ai-btn"),
+    copyDiffAiBtn: shadow.getElementById("copy-diff-ai-btn"),
     exportJsonBtn: shadow.getElementById("export-json-btn"),
     toggleBtn: shadow.getElementById("toggle-btn"),
     panel: shadow.getElementById("panel"),
@@ -4189,6 +4231,7 @@
   }
 
   function flashButtonLabel(btn, nextLabel, restoreLabel) {
+    if (!btn) return;
     btn.textContent = nextLabel;
     const prevTimer = copyTimers.get(btn);
     if (prevTimer) clearTimeout(prevTimer);
@@ -4198,6 +4241,26 @@
         btn.textContent = restoreLabel;
       }, COPY_FEEDBACK_MS),
     );
+  }
+
+  function flashCopyFeedback(btn, ok, restoreLabel = "Copy AI") {
+    if (!btn) return;
+    if (btn.classList?.contains("ai-bar-btn")) {
+      const prevTimer = copyTimers.get(btn);
+      if (prevTimer) clearTimeout(prevTimer);
+      btn.classList.remove("copy-ok", "copy-err");
+      btn.classList.add(ok ? "copy-ok" : "copy-err");
+      btn.setAttribute("aria-label", ok ? "Copied AI report" : "Failed to copy AI report");
+      copyTimers.set(
+        btn,
+        setTimeout(() => {
+          btn.classList.remove("copy-ok", "copy-err");
+          btn.setAttribute("aria-label", "Copy AI diagnostic report");
+        }, COPY_FEEDBACK_MS),
+      );
+      return;
+    }
+    flashButtonLabel(btn, ok ? "Copied" : "Failed", restoreLabel);
   }
 
   function mdInlineText(value) {
@@ -4220,22 +4283,158 @@
     return needsPad ? `${fence} ${text} ${fence}` : `${fence}${text}${fence}`;
   }
 
-  function buildAiReport(summary, detail) {
+  function mdCodeBlock(lang, content) {
+    const text = String(content ?? "").replace(/\r\n/g, "\n");
+    let longest = 2;
+    for (const m of text.matchAll(/`+/g)) {
+      if (m[0].length > longest) longest = m[0].length;
+    }
+    const fence = "`".repeat(longest + 1);
+    const safeLang = String(lang || "").replace(/[^a-zA-Z0-9_-]/g, "");
+    return `${fence}${safeLang}\n${text}\n${fence}`;
+  }
+
+  function mdTableCell(value) {
+    return mdInlineText(value).replace(/\|/g, "\\|");
+  }
+
+  function compactJsonBlock(value, maxChars = AI_REPORT_MAX_JSON_CHARS) {
+    let raw;
+    try {
+      raw = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+    } catch {
+      raw = String(value ?? "");
+    }
+    if (raw.length > maxChars) {
+      raw = `${raw.slice(0, maxChars)}\n… [truncated]`;
+    }
+    return mdCodeBlock("json", raw);
+  }
+
+  function summarizeJsonSchema(value, depth = 0) {
+    if (value === null) return "null";
+    if (value === undefined) return "undefined";
+    const t = typeof value;
+    if (t === "boolean" || t === "number" || t === "string") return t;
+    if (Array.isArray(value)) {
+      if (!value.length) return "Array(0)";
+      if (depth >= 3) return `Array(${value.length})`;
+      return `Array(${value.length}) [${summarizeJsonSchema(value[0], depth + 1)}]`;
+    }
+    if (t === "object") {
+      const keys = Object.keys(value);
+      if (!keys.length) return "{}";
+      if (depth >= 3) return `{… ${keys.length} keys}`;
+      const limit = depth === 0 ? 12 : 6;
+      const shown = keys
+        .slice(0, limit)
+        .map((k) => `${k}: ${summarizeJsonSchema(value[k], depth + 1)}`);
+      if (keys.length > limit) shown.push(`… +${keys.length - limit} more`);
+      return `{ ${shown.join(", ")} }`;
+    }
+    return t;
+  }
+
+  function formatBindingsInline(bindings, limit = 10) {
+    if (!Array.isArray(bindings) || !bindings.length) return "";
+    const shown = bindings.slice(0, limit).map((b) => {
+      if (b && b.value !== null && b.value !== undefined) {
+        return truncateStr(String(b.value), 60);
+      }
+      return `<${b?.type_name || "opaque"}>`;
+    });
+    if (bindings.length > limit) shown.push(`… +${bindings.length - limit} more`);
+    return `[${shown.join(", ")}]`;
+  }
+
+  function buildExplainMarkdown(explainEntry) {
+    if (!explainEntry || explainEntry.loading || explainEntry.error || !explainEntry.data) {
+      return [];
+    }
+    const res = explainEntry.data;
+    const lines = [];
+    const driver = res.driver ? ` (${mdInlineText(res.driver)})` : "";
+    const dur =
+      typeof explainEntry.durationMs === "number" ? ` — ${formatMs(explainEntry.durationMs)}` : "";
+    lines.push(`### EXPLAIN Plan${driver}${dur}`);
+    const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+    if (warnings.length) {
+      for (const w of warnings) {
+        lines.push(`- **Warning:** ${mdInlineText(w)}`);
+      }
+    }
+    if (res.note) {
+      lines.push(`- **Note:** ${mdInlineText(res.note)}`);
+    }
+    const cols = Array.isArray(res.columns) ? res.columns : [];
+    const rows = Array.isArray(res.rows) ? res.rows : [];
+    if (cols.length) {
+      lines.push("");
+      lines.push(`| ${cols.map(mdTableCell).join(" | ")} |`);
+      lines.push(`| ${cols.map(() => "---").join(" | ")} |`);
+      for (const r of rows.slice(0, AI_REPORT_MAX_EXPLAIN_ROWS)) {
+        const cells = cols.map((_, i) => {
+          const cell = Array.isArray(r) ? r[i] : null;
+          if (cell === null || cell === undefined) return "NULL";
+          if (typeof cell === "object") {
+            try {
+              return mdTableCell(JSON.stringify(cell));
+            } catch {
+              return mdTableCell(String(cell));
+            }
+          }
+          return mdTableCell(String(cell));
+        });
+        lines.push(`| ${cells.join(" | ")} |`);
+      }
+      if (rows.length > AI_REPORT_MAX_EXPLAIN_ROWS) {
+        lines.push(`_… ${rows.length - AI_REPORT_MAX_EXPLAIN_ROWS} more EXPLAIN rows omitted_`);
+      }
+    }
+    return lines;
+  }
+
+  function collectorData(detail, id) {
+    return detail?.collectors?.find((c) => c.id === id)?.data || null;
+  }
+
+  function requestTitle(summary, detail) {
     const req = detail || summary || {};
     const qs = req.query_string ? `?${mdInlineText(req.query_string)}` : "";
-    const lines = [
-      `# Toolbar Request Report: ${mdInlineText(req.method || "GET")} ${mdInlineText(req.path || "/")}${qs}`,
-      "",
-    ];
+    return `${mdInlineText(req.method || "GET")} ${mdInlineText(req.path || "/")}${qs}`;
+  }
 
-    const col = (id) => detail?.collectors?.find((c) => c.id === id)?.data || null;
-    const route = col("route");
-    const requestData = col("request");
-    const exceptions = col("exceptions");
-    const queries = col("queries");
-    const cache = col("cache");
-    const http = col("http_client");
-    const messages = col("messages");
+  function extractValidationErrors(sessionData, viewsData) {
+    if (!isEmptyValue(sessionData?.errors)) return sessionData.errors;
+    const inertia = viewsData?.inertia;
+    if (!isEmptyValue(inertia?.errors)) return inertia.errors;
+    if (!isEmptyValue(inertia?.props?.errors)) return inertia.props.errors;
+    return null;
+  }
+
+  function extractFlashData(sessionData, viewsData) {
+    if (!isEmptyValue(sessionData?.flash)) return sessionData.flash;
+    const inertia = viewsData?.inertia;
+    if (!isEmptyValue(inertia?.flash)) return inertia.flash;
+    if (!isEmptyValue(inertia?.props?.flash)) return inertia.props.flash;
+    return null;
+  }
+
+  function buildAiReport(summary, detail) {
+    const req = detail || summary || {};
+    const reqId = detail?.id || summary?.id || "";
+    const lines = [`# Toolbar Request Report: ${requestTitle(summary, detail)}`, ""];
+
+    const route = collectorData(detail, "route");
+    const requestData = collectorData(detail, "request");
+    const sessionData = collectorData(detail, "session");
+    const viewsData = collectorData(detail, "views");
+    const timelineData = collectorData(detail, "timeline");
+    const exceptions = collectorData(detail, "exceptions");
+    const queries = collectorData(detail, "queries");
+    const cache = collectorData(detail, "cache");
+    const http = collectorData(detail, "http_client");
+    const messages = collectorData(detail, "messages");
 
     lines.push("## Overview");
     lines.push(`- **Status:** ${req.status ?? "—"}`);
@@ -4248,7 +4447,8 @@
     if (respBytes > 0) {
       lines.push(`- **Response Size:** ${formatBytes(respBytes)}`);
     }
-    const inertiaComp = detail?.inertia_component || summary?.inertia_component;
+    const inertiaComp =
+      viewsData?.inertia?.component || detail?.inertia_component || summary?.inertia_component;
     if (inertiaComp) lines.push(`- **Inertia:** ${mdInlineText(inertiaComp)}`);
     const userLabel = detail?.user_label || summary?.user_label;
     if (userLabel) lines.push(`- **User:** ${mdInlineText(userLabel)}`);
@@ -4272,6 +4472,71 @@
     const redirectTo = requestData?.redirect_to || detail?.redirect_to || summary?.redirect_to;
     if (redirectFrom) lines.push(`- **Redirected From:** ${mdInlineText(redirectFrom)}`);
     if (redirectTo) lines.push(`- **Redirected To:** ${mdInlineText(redirectTo)}`);
+
+    const queryEntries = queryParamEntries(requestData?.query_params);
+    const hasInput = !isEmptyValue(requestData?.input);
+    if (queryEntries.length || hasInput) {
+      lines.push("", "## Request Input");
+      if (queryEntries.length) {
+        lines.push(
+          `- **Query Params:** ${queryEntries
+            .slice(0, 20)
+            .map(
+              ([k, v]) =>
+                `${mdInlineCode(k)}=${mdInlineCode(truncateStr(typeof v === "string" ? v : JSON.stringify(v), 80))}`,
+            )
+            .join(", ")}`,
+        );
+      }
+      if (hasInput) {
+        lines.push(compactJsonBlock(requestData.input));
+      }
+    }
+
+    const validationErrors = extractValidationErrors(sessionData, viewsData);
+    const flashData = extractFlashData(sessionData, viewsData);
+    if (validationErrors || flashData) {
+      lines.push("", "## Validation Errors & Flash");
+      if (validationErrors) {
+        lines.push("- **Validation Errors:**");
+        lines.push(compactJsonBlock(validationErrors));
+      }
+      if (flashData) {
+        lines.push("- **Flash:**");
+        lines.push(compactJsonBlock(flashData, 600));
+      }
+    }
+
+    const inertia =
+      viewsData?.inertia && typeof viewsData.inertia === "object" ? viewsData.inertia : null;
+    const templates = Array.isArray(viewsData?.templates) ? viewsData.templates : [];
+    if (inertia || templates.length) {
+      lines.push("", "## Views");
+      if (inertia) {
+        const mode = viewsData.is_inertia_xhr ? "XHR" : "Initial HTML";
+        lines.push(
+          `- **Inertia Component:** ${mdInlineCode(inertia.component || "unknown")} (${mode})`,
+        );
+        if (
+          inertia.props &&
+          typeof inertia.props === "object" &&
+          Object.keys(inertia.props).length
+        ) {
+          lines.push(`- **Props Shape:** ${mdInlineCode(summarizeJsonSchema(inertia.props, 0))}`);
+        }
+      }
+      if (templates.length) {
+        lines.push(
+          `- **Templates (${templates.length}):** ${templates
+            .slice(0, 10)
+            .map(
+              (t) =>
+                `${mdInlineCode(t.name || "template")} (${mdInlineText(t.engine || "view")}, ${formatMs(Number(t.duration_ms) || 0)})`,
+            )
+            .join(", ")}`,
+        );
+      }
+    }
 
     const excItems = Array.isArray(exceptions?.items) ? exceptions.items : [];
     if (excItems.length) {
@@ -4305,18 +4570,86 @@
       if (nPlusOne.size) {
         lines.push("- **N+1 Suspects:**");
         for (const [sql, group] of nPlusOne) {
+          const locs = [
+            ...new Set(
+              statements.filter((s) => s.sql === sql && s.location).map((s) => s.location),
+            ),
+          ];
+          const locSuffix = locs.length === 1 ? ` (${mdInlineText(locs[0])})` : "";
           lines.push(
-            `  - ${group.count}× (${formatMs(group.ms)} total): ${mdInlineCode(truncateStr(sql, 200))}`,
+            `  - ${group.count}× (${formatMs(group.ms)} total): ${mdInlineCode(truncateStr(sql, 200))}${locSuffix}`,
           );
         }
       }
-      const slowest = [...statements]
-        .sort((a, b) => elapsed(b) - elapsed(a))
+      const indexed = statements.map((q, idx) => ({ q, idx }));
+      const slowest = [...indexed]
+        .sort((a, b) => elapsed(b.q) - elapsed(a.q))
         .slice(0, AI_REPORT_MAX_SLOWEST_QUERIES);
+      const explainedIndices = new Set();
       lines.push("- **Slowest Statements:**");
-      for (const q of slowest) {
+      for (const { q, idx } of slowest) {
         const loc = q.location ? ` (${mdInlineText(q.location)})` : "";
-        lines.push(`  - ${formatMs(elapsed(q))}: ${mdInlineCode(truncateStr(q.sql, 200))}${loc}`);
+        const bindStr = formatBindingsInline(q.bindings);
+        const bindPart = bindStr ? ` — bindings: ${mdInlineCode(bindStr)}` : "";
+        lines.push(
+          `  - ${formatMs(elapsed(q))}: ${mdInlineCode(truncateStr(q.sql, 200))}${loc}${bindPart}`,
+        );
+        const exp = reqId ? state.explains.get(`${reqId}:${idx}`) : null;
+        if (exp && !exp.loading && !exp.error && exp.data) {
+          explainedIndices.add(idx);
+          const warnSummary =
+            Array.isArray(exp.data.warnings) && exp.data.warnings.length
+              ? `Warnings: ${exp.data.warnings.map(mdInlineText).join("; ")}`
+              : "No full scan warnings";
+          lines.push(`    - EXPLAIN: ${warnSummary}`);
+        }
+      }
+      // Include full EXPLAIN tables for any cached EXPLAIN plans on this request
+      if (reqId) {
+        for (let idx = 0; idx < statements.length; idx += 1) {
+          const exp = state.explains.get(`${reqId}:${idx}`);
+          const expLines = buildExplainMarkdown(exp);
+          if (expLines.length) {
+            lines.push("", ...expLines);
+            if (!explainedIndices.has(idx)) {
+              lines.push(
+                `_Query #${idx + 1}:_ ${mdInlineCode(truncateStr(statements[idx]?.sql || "", 160))}`,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    if (timelineData) {
+      const ctx = computeTimelineContext(timelineData, detail);
+      if (ctx.rawTotal > 0 || ctx.allEvents.length > 0) {
+        const httpSum = ctx.httpEvents.reduce((s, e) => s + (Number(e.duration_ms) || 0), 0);
+        const cacheSum = ctx.cacheEvents.reduce((s, e) => s + (Number(e.duration_ms) || 0), 0);
+        const viewSum = ctx.viewEvents.reduce((s, e) => s + (Number(e.duration_ms) || 0), 0);
+        const breakdown = [
+          `App ${formatMs(ctx.appMs)} (${ctx.appSharePct.toFixed(0)}%)`,
+          `SQL ${ctx.queryEvents.length}q ${formatMs(ctx.sqlSumMs)} (${ctx.sqlSharePct.toFixed(0)}%)`,
+        ];
+        if (ctx.httpEvents.length)
+          breakdown.push(`HTTP ${ctx.httpEvents.length} (${formatMs(httpSum)})`);
+        if (ctx.cacheEvents.length)
+          breakdown.push(`Cache ${ctx.cacheEvents.length} (${formatMs(cacheSum)})`);
+        if (ctx.viewEvents.length)
+          breakdown.push(`Views ${ctx.viewEvents.length} (${formatMs(viewSum)})`);
+        lines.push("", `## Timeline (${formatMs(ctx.rawTotal)})`);
+        lines.push(`- **Breakdown:** ${breakdown.join(" · ")}`);
+        if (ctx.spanEvents.length) {
+          const topSpans = [...ctx.spanEvents]
+            .sort((a, b) => (Number(b.duration_ms) || 0) - (Number(a.duration_ms) || 0))
+            .slice(0, AI_REPORT_MAX_SPANS);
+          lines.push("- **Top Spans:**");
+          for (const sp of topSpans) {
+            lines.push(
+              `  - ${mdInlineCode(sp.label || "span")}: ${formatMs(Number(sp.duration_ms) || 0)} (at +${formatMs(Number(sp.start_ms) || 0)})`,
+            );
+          }
+        }
       }
     }
 
@@ -4363,10 +4696,589 @@
         lines.push(
           `- **${mdInlineText(String(m.level || "warn").toUpperCase())}**${target}: ${mdInlineText(m.message || "")}${loc}`,
         );
+        const fields = objectEntries(m.fields);
+        if (fields.length) {
+          lines.push(
+            `  - Fields: ${fields
+              .slice(0, 8)
+              .map(
+                ([k, v]) => `${mdInlineCode(k)}=${mdInlineCode(truncateStr(String(v ?? ""), 80))}`,
+              )
+              .join(", ")}`,
+          );
+        }
       }
     }
 
     return lines.join("\n");
+  }
+
+  function buildExceptionAiReport(summary, detail, excIdx) {
+    const exceptions = collectorData(detail, "exceptions");
+    const items = Array.isArray(exceptions?.items) ? exceptions.items : [];
+    const ex = items[excIdx];
+    if (!ex) return buildAiReport(summary, detail);
+
+    const route = collectorData(detail, "route");
+    const requestData = collectorData(detail, "request");
+    const queries = collectorData(detail, "queries");
+    const messages = collectorData(detail, "messages");
+
+    const lines = [
+      `# Exception Report: ${mdInlineText(ex.error_type || "Error")} (${requestTitle(summary, detail)})`,
+      "",
+      "## Exception",
+      `- **Type:** ${mdInlineCode(ex.error_type || "Error")}`,
+      `- **Status:** ${ex.status ?? detail?.status ?? 500}`,
+      `- **Message:** ${mdInlineText(ex.message || "(no message)")}`,
+    ];
+    if (ex.location) lines.push(`- **Location:** ${mdInlineCode(ex.location)}`);
+    if (typeof ex.offset_ms === "number")
+      lines.push(`- **Occurred At:** +${formatMs(ex.offset_ms)}`);
+    if (Array.isArray(ex.chain) && ex.chain.length) {
+      lines.push("- **Cause Chain:**");
+      ex.chain.forEach((cause, i) => {
+        lines.push(`  ${i + 1}. ${mdInlineText(cause)}`);
+      });
+    }
+
+    lines.push("", "## Request Context");
+    if (route?.uri || route?.handler) {
+      lines.push(
+        `- **Route:** ${mdInlineCode(route.uri || "—")} -> ${mdInlineCode(route.handler || "—")}`,
+      );
+    }
+    const routeParams = objectEntries(route?.parameters);
+    if (routeParams.length) {
+      lines.push(
+        `- **Route Params:** ${routeParams
+          .map(([k, v]) => `${mdInlineCode(k)}=${mdInlineCode(String(v ?? ""))}`)
+          .join(", ")}`,
+      );
+    }
+    if (Array.isArray(route?.middleware) && route.middleware.length) {
+      lines.push(`- **Middleware:** ${route.middleware.map(mdInlineText).join(", ")}`);
+    }
+    const userLabel = detail?.user_label || summary?.user_label;
+    if (userLabel) lines.push(`- **User:** ${mdInlineText(userLabel)}`);
+
+    const queryEntries = queryParamEntries(requestData?.query_params);
+    if (queryEntries.length) {
+      lines.push(
+        `- **Query Params:** ${queryEntries
+          .slice(0, 20)
+          .map(
+            ([k, v]) =>
+              `${mdInlineCode(k)}=${mdInlineCode(truncateStr(typeof v === "string" ? v : JSON.stringify(v), 80))}`,
+          )
+          .join(", ")}`,
+      );
+    }
+    if (!isEmptyValue(requestData?.input)) {
+      lines.push("", "### Request Input", compactJsonBlock(requestData.input));
+    }
+
+    const statements = Array.isArray(queries?.statements) ? queries.statements : [];
+    if (statements.length) {
+      const exOffset = typeof ex.offset_ms === "number" ? ex.offset_ms : Infinity;
+      const prior = statements.filter((q) => (Number(q.offset_ms) || 0) <= exOffset);
+      const recent = (prior.length ? prior : statements).slice(-5);
+      lines.push("", `## Preceding SQL Queries (${recent.length} of ${statements.length})`);
+      for (const q of recent) {
+        const loc = q.location ? ` (${mdInlineText(q.location)})` : "";
+        const bindStr = formatBindingsInline(q.bindings);
+        const bindPart = bindStr ? ` — bindings: ${mdInlineCode(bindStr)}` : "";
+        lines.push(
+          `- ${formatMs(elapsed(q))}: ${mdInlineCode(truncateStr(q.sql, 220))}${loc}${bindPart}`,
+        );
+      }
+    }
+
+    const msgItems = Array.isArray(messages)
+      ? messages
+      : Array.isArray(messages?.items)
+        ? messages.items
+        : [];
+    const importantMsgs = msgItems.filter((m) => m?.level === "error" || m?.level === "warn");
+    if (importantMsgs.length) {
+      lines.push("", `## Warnings & Errors (${importantMsgs.length})`);
+      for (const m of importantMsgs.slice(0, AI_REPORT_MAX_MESSAGES)) {
+        const loc = m.location ? ` (${mdInlineText(m.location)})` : "";
+        lines.push(
+          `- **${mdInlineText(String(m.level || "warn").toUpperCase())}**: ${mdInlineText(m.message || "")}${loc}`,
+        );
+      }
+    }
+
+    return lines.join("\n");
+  }
+
+  function buildQueryAiReport(summary, detail, queryIdx, mode = "slow") {
+    const queries = collectorData(detail, "queries");
+    const statements = Array.isArray(queries?.statements) ? queries.statements : [];
+    const q = statements[queryIdx];
+    if (!q) return buildAiReport(summary, detail);
+
+    const route = collectorData(detail, "route");
+    const reqId = detail?.id || summary?.id || "";
+    const threshold = slowThresholdMs(queries);
+
+    let titlePrefix = "Slow Query Report";
+    let groupRuns = [q];
+    if (mode === "n1") {
+      titlePrefix = "N+1 Query Report";
+      groupRuns = statements.filter((s) => s.sql === q.sql);
+    } else if (mode === "dup") {
+      titlePrefix = "Duplicate Query Report";
+      const targetKey = queryKey(q);
+      groupRuns = targetKey !== null ? statements.filter((s) => queryKey(s) === targetKey) : [q];
+    } else if (mode === "explain") {
+      titlePrefix = "SQL Query & EXPLAIN Report";
+    }
+
+    const totalMs = groupRuns.reduce((sum, s) => sum + elapsed(s), 0);
+    const locations = [...new Set(groupRuns.map((s) => s.location).filter(Boolean))];
+    const lines = [`# ${titlePrefix}: ${requestTitle(summary, detail)}`, "", "## Query Details"];
+    if (route?.uri || route?.handler) {
+      lines.push(
+        `- **Route:** ${mdInlineCode(route.uri || "—")} -> ${mdInlineCode(route.handler || "—")}`,
+      );
+    }
+    const connDriver = [q.connection, q.driver].filter(Boolean).join(" / ");
+    if (connDriver) lines.push(`- **Connection / Driver:** ${mdInlineText(connDriver)}`);
+    if (mode === "n1" || mode === "dup") {
+      lines.push(`- **Executions:** ${groupRuns.length}× (${formatMs(totalMs)} total)`);
+    } else {
+      const slowTag = elapsed(q) >= threshold ? ` (≥${threshold}ms slow threshold)` : "";
+      lines.push(`- **Duration:** ${formatMs(elapsed(q))}${slowTag}`);
+    }
+    if (locations.length === 1) {
+      lines.push(`- **Location:** ${mdInlineCode(locations[0])}`);
+    } else if (locations.length > 1) {
+      lines.push(`- **Locations:** ${locations.slice(0, 6).map(mdInlineCode).join(", ")}`);
+    }
+    if (q.joined_transaction) lines.push("- **Transaction:** Inside active transaction");
+
+    lines.push("", "### SQL", mdCodeBlock("sql", q.sql || ""));
+
+    if (mode === "n1") {
+      const sampleRuns = groupRuns
+        .filter((r) => Array.isArray(r.bindings) && r.bindings.length)
+        .slice(0, 6);
+      if (sampleRuns.length) {
+        lines.push("", `### Sample Bindings (${sampleRuns.length} of ${groupRuns.length} runs)`);
+        for (const run of sampleRuns) {
+          lines.push(
+            `- ${formatMs(elapsed(run))}: ${mdInlineCode(formatBindingsInline(run.bindings))}`,
+          );
+        }
+      }
+    } else if (Array.isArray(q.bindings) && q.bindings.length) {
+      lines.push("", `- **Bindings:** ${mdInlineCode(formatBindingsInline(q.bindings))}`);
+      lines.push(
+        "",
+        "### Runnable SQL",
+        mdCodeBlock("sql", interpolateSql(q.sql, q.bindings, q.driver)),
+      );
+    }
+
+    const explainEntry = reqId ? state.explains.get(`${reqId}:${queryIdx}`) : null;
+    const explainLines = buildExplainMarkdown(explainEntry);
+    if (explainLines.length) {
+      lines.push("", ...explainLines);
+    }
+
+    return lines.join("\n");
+  }
+
+  function buildTimelineAiReport(summary, detail) {
+    const timelineData = collectorData(detail, "timeline");
+    if (!timelineData) return buildAiReport(summary, detail);
+    const ctx = computeTimelineContext(timelineData, detail);
+    const route = collectorData(detail, "route");
+    const queries = collectorData(detail, "queries");
+    const statements = Array.isArray(queries?.statements) ? queries.statements : [];
+
+    const httpSum = ctx.httpEvents.reduce((s, e) => s + (Number(e.duration_ms) || 0), 0);
+    const cacheSum = ctx.cacheEvents.reduce((s, e) => s + (Number(e.duration_ms) || 0), 0);
+    const viewSum = ctx.viewEvents.reduce((s, e) => s + (Number(e.duration_ms) || 0), 0);
+    const pctOf = (ms) =>
+      ctx.rawTotal > 0 ? `${Math.min(100, (ms / ctx.rawTotal) * 100).toFixed(1)}%` : "0%";
+
+    const lines = [
+      `# Timeline Bottleneck Report: ${requestTitle(summary, detail)}`,
+      "",
+      "## Summary",
+      `- **Total Duration:** ${formatMs(ctx.rawTotal)}`,
+      `- **App Time:** ${formatMs(ctx.appMs)} (${ctx.appSharePct.toFixed(1)}%)`,
+      `- **SQL Time:** ${ctx.queryEvents.length} queries — ${formatMs(ctx.sqlWallMs)} wall / ${formatMs(ctx.sqlSumMs)} sum (${ctx.sqlSharePct.toFixed(1)}%)`,
+    ];
+    if (ctx.httpEvents.length) {
+      lines.push(
+        `- **Outbound HTTP:** ${ctx.httpEvents.length} calls — ${formatMs(httpSum)} (${pctOf(httpSum)})`,
+      );
+    }
+    if (ctx.cacheEvents.length) {
+      lines.push(
+        `- **Cache:** ${ctx.cacheEvents.length} ops — ${formatMs(cacheSum)} (${pctOf(cacheSum)})`,
+      );
+    }
+    if (ctx.viewEvents.length) {
+      lines.push(
+        `- **Views:** ${ctx.viewEvents.length} renders — ${formatMs(viewSum)} (${pctOf(viewSum)})`,
+      );
+    }
+    if (route?.uri || route?.handler) {
+      lines.push(
+        `- **Route:** ${mdInlineCode(route.uri || "—")} -> ${mdInlineCode(route.handler || "—")}`,
+      );
+    }
+
+    const timedEvents = ctx.allEvents
+      .filter((ev) => (Number(ev.duration_ms) || 0) > 0)
+      .sort((a, b) => (Number(b.duration_ms) || 0) - (Number(a.duration_ms) || 0))
+      .slice(0, AI_REPORT_MAX_TIMELINE_EVENTS);
+
+    if (timedEvents.length) {
+      lines.push("", `## Slowest Events (Top ${timedEvents.length})`);
+      for (const ev of timedEvents) {
+        const dur = Number(ev.duration_ms) || 0;
+        const start = Number(ev.start_ms) || 0;
+        let kind = String(ev.kind || "event").toUpperCase();
+        let label = ev.label || "";
+        let loc = ev.location || "";
+        if (ev.kind === "query") {
+          const resolved = resolveTimelineQuery(ev, detail);
+          kind = ev.op || "SQL";
+          label = truncateStr(resolved.sql || ev.label || "query", 160);
+          loc = resolved.location || loc;
+        } else if (ev.kind === "http") {
+          kind = "HTTP";
+          label = `${ev.method || "GET"} ${ev.url || ev.label || ""}${ev.status != null ? ` [${ev.status}]` : ""}`;
+        } else if (ev.kind === "cache") {
+          kind = `CACHE ${String(ev.operation || "").toUpperCase()}`.trim();
+          label = ev.key || ev.label || "";
+        }
+        const locPart = loc ? ` (${mdInlineText(loc)})` : "";
+        lines.push(
+          `- **${formatMs(dur)}** (${pctOf(dur)}, +${formatMs(start)}) [${mdInlineText(kind)}] ${mdInlineCode(label)}${locPart}`,
+        );
+      }
+    }
+
+    const nPlusOne = findNPlusOne(statements);
+    if (nPlusOne.size) {
+      lines.push("", "## N+1 Suspects");
+      for (const [sql, group] of nPlusOne) {
+        lines.push(
+          `- ${group.count}× (${formatMs(group.ms)} total): ${mdInlineCode(truncateStr(sql, 180))}`,
+        );
+      }
+    }
+
+    return lines.join("\n");
+  }
+
+  function shellSingleQuote(str) {
+    return `'${String(str ?? "").replace(/'/g, "'\\''")}'`;
+  }
+
+  function buildCurlCommand(summary, detail) {
+    const req = detail || summary || {};
+    const requestData = collectorData(detail, "request");
+    const method = String(req.method || "GET").toUpperCase();
+    const path = String(req.path || "/");
+    const qs = req.query_string ? `?${req.query_string}` : "";
+
+    const rawHeaders = Object.entries(requestData?.request_headers || {}).flatMap(([k, raw]) =>
+      (Array.isArray(raw) ? raw : [raw]).map((v) => [k, v]),
+    );
+
+    let origin = "";
+    try {
+      if (typeof location !== "undefined" && /^https?:\/\//i.test(String(location.origin || ""))) {
+        origin = location.origin;
+      }
+    } catch {}
+    if (!origin) {
+      const hostRow = rawHeaders.find(([k]) => k.toLowerCase() === "host");
+      if (hostRow?.[1]) {
+        const cleanHost = String(hostRow[1]).replace(/[\r\n\s]/g, "");
+        if (cleanHost) origin = `http://${cleanHost}`;
+      }
+    }
+    const url = `${origin}${path}${qs}`.replace(/[\r\n]/g, "");
+
+    const skipHeaders = new Set([
+      "host",
+      "content-length",
+      "connection",
+      "accept-encoding",
+      "upgrade-insecure-requests",
+      "priority",
+      "origin",
+      "referer",
+    ]);
+
+    const lines = [
+      method !== "GET" ? `curl -X ${shellSingleQuote(method)}` : "curl",
+      shellSingleQuote(url),
+    ];
+
+    let hasContentType = false;
+    for (const [rawKey, rawVal] of rawHeaders) {
+      const k = String(rawKey || "")
+        .replace(/[\r\n:]/g, "")
+        .trim();
+      const lower = k.toLowerCase();
+      if (!k || skipHeaders.has(lower) || lower.startsWith("sec-")) continue;
+      if (lower === "content-type") hasContentType = true;
+      const v = String(rawVal ?? "")
+        .replace(/[\r\n]+/g, " ")
+        .trim();
+      lines.push(`-H ${shellSingleQuote(`${k}: ${v}`)}`);
+    }
+
+    const hasInput = !isEmptyValue(requestData?.input);
+    if (hasInput && method !== "GET" && method !== "HEAD") {
+      const bodyStr =
+        typeof requestData.input === "string"
+          ? requestData.input
+          : JSON.stringify(requestData.input);
+      if (!hasContentType && typeof requestData.input === "object") {
+        lines.push(`-H ${shellSingleQuote("Content-Type: application/json")}`);
+      }
+      lines.push(`--data-raw ${shellSingleQuote(bodyStr)}`);
+    }
+
+    return lines.join(" \\\n  ");
+  }
+
+  function buildValidationAiReport(summary, detail) {
+    const route = collectorData(detail, "route");
+    const requestData = collectorData(detail, "request");
+    const sessionData = collectorData(detail, "session");
+    const viewsData = collectorData(detail, "views");
+    const errors = extractValidationErrors(sessionData, viewsData);
+    const flash = extractFlashData(sessionData, viewsData);
+
+    const lines = [
+      `# Validation Error Report: ${requestTitle(summary, detail)}`,
+      "",
+      "## Overview",
+      `- **Status:** ${detail?.status ?? summary?.status ?? "—"}`,
+    ];
+    if (route?.uri || route?.handler) {
+      lines.push(
+        `- **Route:** ${mdInlineCode(route.uri || "—")} -> ${mdInlineCode(route.handler || "—")}`,
+      );
+    }
+    const redirectFrom =
+      requestData?.redirect_from_label ||
+      detail?.redirect_from_label ||
+      summary?.redirect_from_label;
+    if (redirectFrom) lines.push(`- **Redirected From:** ${mdInlineText(redirectFrom)}`);
+
+    if (errors) {
+      lines.push("", "## Validation Errors", compactJsonBlock(errors));
+    }
+    if (!isEmptyValue(sessionData?.old_input)) {
+      lines.push("", "## Old Input", compactJsonBlock(sessionData.old_input));
+    }
+    if (!isEmptyValue(requestData?.input)) {
+      lines.push("", "## Request Input", compactJsonBlock(requestData.input));
+    }
+    if (flash) {
+      lines.push("", "## Flash Data", compactJsonBlock(flash, 600));
+    }
+
+    return lines.join("\n");
+  }
+
+  function collectRedirectChain(startSummary) {
+    if (!startSummary) return [];
+    const byId = new Map(state.summaries.map((s) => [s.id, s]));
+    const chain = [];
+    const seen = new Set();
+    let cur = startSummary;
+    while (cur && !seen.has(cur.id) && chain.length < AI_REPORT_MAX_REDIRECT_CHAIN) {
+      seen.add(cur.id);
+      chain.push(cur);
+      cur = cur.redirect_from ? byId.get(cur.redirect_from) : null;
+    }
+    return chain.reverse();
+  }
+
+  function buildRedirectChainAiReport(steps) {
+    const lines = [`# Redirect Chain Report (${steps.length} requests)`, "", "## Flow"];
+    steps.forEach(({ summary, detail }, i) => {
+      const req = detail || summary || {};
+      const to =
+        collectorData(detail, "request")?.redirect_to ||
+        detail?.redirect_to ||
+        summary?.redirect_to;
+      const arrow = to ? ` -> ${mdInlineCode(to)}` : "";
+      lines.push(
+        `${i + 1}. **${requestTitle(summary, detail)}** [${req.status ?? "—"}] (${formatMs(Number(req.duration_ms) || 0)})${arrow}`,
+      );
+    });
+    steps.forEach(({ summary, detail }, i) => {
+      const stepReport = buildAiReport(summary, detail).replace(/^# /gm, `## Step ${i + 1}: `);
+      lines.push("", "---", "", stepReport);
+    });
+    return lines.join("\n");
+  }
+
+  function findPreviousSameRoute(summary) {
+    if (!summary) return null;
+    const idx = state.summaries.findIndex((r) => r.id === summary.id);
+    const start = idx === -1 ? 0 : idx + 1;
+    const method = String(summary.method || "").toUpperCase();
+    const path = String(summary.path || "");
+    for (let i = start; i < state.summaries.length; i += 1) {
+      const cand = state.summaries[i];
+      if (
+        cand.id !== summary.id &&
+        String(cand.method || "").toUpperCase() === method &&
+        String(cand.path || "") === path
+      ) {
+        return cand;
+      }
+    }
+    return null;
+  }
+
+  function formatDelta(before, after, unit = "") {
+    const diff = after - before;
+    if (Math.abs(diff) < 0.005) return "0";
+    const sign = diff > 0 ? "+" : "";
+    const absStr =
+      unit === "ms" ? formatMs(Math.abs(diff)) : String(Math.round(Math.abs(diff) * 10) / 10);
+    const signed = `${sign}${diff < 0 ? "-" : ""}${absStr}${unit && unit !== "ms" ? unit : ""}`;
+    if (before > 0) {
+      const pct = ((diff / before) * 100).toFixed(1);
+      return `${signed} (${diff > 0 ? "+" : ""}${pct}%)`;
+    }
+    return signed;
+  }
+
+  function buildDiffAiReport(prevSummary, prevDetail, currSummary, currDetail) {
+    const prevReq = prevDetail || prevSummary || {};
+    const currReq = currDetail || currSummary || {};
+    const prevQ = collectorData(prevDetail, "queries");
+    const currQ = collectorData(currDetail, "queries");
+    const prevStmts = Array.isArray(prevQ?.statements) ? prevQ.statements : [];
+    const currStmts = Array.isArray(currQ?.statements) ? currQ.statements : [];
+    const prevN1 = findNPlusOne(prevStmts);
+    const currN1 = findNPlusOne(currStmts);
+    const prevExc = collectorData(prevDetail, "exceptions")?.items || [];
+    const currExc = collectorData(currDetail, "exceptions")?.items || [];
+    const prevCache = collectorData(prevDetail, "cache");
+    const currCache = collectorData(currDetail, "cache");
+    const prevHttp = collectorData(prevDetail, "http_client")?.requests || [];
+    const currHttp = collectorData(currDetail, "http_client")?.requests || [];
+
+    const prevDur = Number(prevReq.duration_ms) || 0;
+    const currDur = Number(currReq.duration_ms) || 0;
+    const prevQCount = Number(prevQ?.count ?? prevSummary?.query_count ?? prevStmts.length) || 0;
+    const currQCount = Number(currQ?.count ?? currSummary?.query_count ?? currStmts.length) || 0;
+    const prevQMs = Number(prevQ?.total_ms ?? prevSummary?.total_query_ms) || 0;
+    const currQMs = Number(currQ?.total_ms ?? currSummary?.total_query_ms) || 0;
+
+    const lines = [
+      `# Request Diff Report: ${requestTitle(currSummary, currDetail)}`,
+      "",
+      `- **Before:** ${mdInlineCode(prevSummary.id)} (${prevReq.status ?? "—"}, ${formatMs(prevDur)})`,
+      `- **After:** ${mdInlineCode(currSummary.id)} (${currReq.status ?? "—"}, ${formatMs(currDur)})`,
+      "",
+      "| Metric | Before | After | Delta |",
+      "| --- | --- | --- | --- |",
+      `| Status | ${prevReq.status ?? "—"} | ${currReq.status ?? "—"} | ${prevReq.status === currReq.status ? "same" : `${prevReq.status ?? "—"} -> ${currReq.status ?? "—"}`} |`,
+      `| Duration | ${formatMs(prevDur)} | ${formatMs(currDur)} | ${formatDelta(prevDur, currDur, "ms")} |`,
+      `| SQL Queries | ${prevQCount} | ${currQCount} | ${formatDelta(prevQCount, currQCount)} |`,
+      `| SQL Time | ${formatMs(prevQMs)} | ${formatMs(currQMs)} | ${formatDelta(prevQMs, currQMs, "ms")} |`,
+    ];
+
+    if (prevN1.size || currN1.size) {
+      lines.push(
+        `| N+1 Groups | ${prevN1.size} | ${currN1.size} | ${formatDelta(prevN1.size, currN1.size)} |`,
+      );
+    }
+    const prevDups = Number(prevQ?.duplicate_count) || 0;
+    const currDups = Number(currQ?.duplicate_count) || 0;
+    if (prevDups || currDups) {
+      lines.push(
+        `| Exact Duplicates | ${prevDups} | ${currDups} | ${formatDelta(prevDups, currDups)} |`,
+      );
+    }
+    if (Number(prevCache?.count) || Number(currCache?.count)) {
+      lines.push(
+        `| Cache Ops | ${prevCache?.count || 0} | ${currCache?.count || 0} | ${formatDelta(Number(prevCache?.count) || 0, Number(currCache?.count) || 0)} |`,
+      );
+    }
+    if (prevHttp.length || currHttp.length) {
+      lines.push(
+        `| Outbound HTTP | ${prevHttp.length} | ${currHttp.length} | ${formatDelta(prevHttp.length, currHttp.length)} |`,
+      );
+    }
+    if (prevExc.length || currExc.length) {
+      lines.push(
+        `| Exceptions | ${prevExc.length} | ${currExc.length} | ${formatDelta(prevExc.length, currExc.length)} |`,
+      );
+    }
+
+    const resolvedN1 = [...prevN1.keys()].filter((sql) => !currN1.has(sql));
+    const newN1 = [...currN1.keys()].filter((sql) => !prevN1.has(sql));
+    if (resolvedN1.length || newN1.length) {
+      lines.push("", "## N+1 Changes");
+      for (const sql of resolvedN1) {
+        const g = prevN1.get(sql);
+        lines.push(
+          `- **Resolved:** ${g.count}× (${formatMs(g.ms)}) ${mdInlineCode(truncateStr(sql, 160))}`,
+        );
+      }
+      for (const sql of newN1) {
+        const g = currN1.get(sql);
+        lines.push(
+          `- **New:** ${g.count}× (${formatMs(g.ms)}) ${mdInlineCode(truncateStr(sql, 160))}`,
+        );
+      }
+    }
+
+    return lines.join("\n");
+  }
+
+  async function ensureDetail(id, seq) {
+    let detail = state.details.get(id);
+    if (!detail) {
+      await loadDetail(id);
+      if (seq !== state.clearSeq) return null;
+      detail = state.details.get(id);
+    }
+    if (!detail || detail.__error) return null;
+    return detail;
+  }
+
+  async function triggerCopyAi(btn) {
+    const summary = selectedSummary();
+    if (!summary) return;
+    const seq = state.clearSeq;
+    let detail = state.details.get(summary.id);
+    if (!detail) {
+      await loadDetail(summary.id);
+      if (seq !== state.clearSeq) return;
+      detail = state.details.get(summary.id);
+    }
+    if (!detail || detail.__error) {
+      flashCopyFeedback(btn, false, "Copy AI");
+      return;
+    }
+    try {
+      await copyText(buildAiReport(summary, detail));
+      flashCopyFeedback(btn, true, "Copy AI");
+    } catch {
+      flashCopyFeedback(btn, false, "Copy AI");
+    }
   }
 
   function rerenderQueryRows() {
@@ -4858,7 +5770,13 @@
     el.pinBtn.setAttribute("aria-checked", String(state.pinned));
     el.pinBtn.setAttribute("aria-pressed", String(state.pinned));
     el.pinBtn.textContent = state.pinned ? "Pinned" : "Pin";
+    el.barCopyAiBtn.hidden = !summary;
     el.copyAiBtn.hidden = !summary;
+    const hasChainInHistory = Boolean(
+      summary?.redirect_from && state.summaries.some((r) => r.id === summary.redirect_from),
+    );
+    el.copyChainAiBtn.hidden = !hasChainInHistory;
+    el.copyDiffAiBtn.hidden = !(summary && findPreviousSameRoute(summary));
     el.exportJsonBtn.hidden = !summary;
 
     if (summary) {
@@ -4992,13 +5910,20 @@
       returnFocusTo?.focus?.();
       return;
     }
-    if (e.repeat || !e.altKey || !e.shiftKey || e.code !== "KeyL") return;
+    if (e.repeat || !e.altKey || !e.shiftKey) return;
+    if (e.code !== "KeyL" && e.code !== "KeyC") return;
     const active = e.composedPath?.()[0] || document.activeElement;
     const tag = active?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || active?.isContentEditable) {
       return;
     }
     e.preventDefault();
+    if (e.code === "KeyC") {
+      if (selectedSummary()) {
+        triggerCopyAi(el.barCopyAiBtn);
+      }
+      return;
+    }
     if (state.minimized) toggleMinimized(false, true);
     else toggleOpen();
   }
@@ -5099,24 +6024,106 @@
       return;
     }
     if (action === "copy-ai") {
+      await triggerCopyAi(target);
+      return;
+    }
+    if (action === "copy-chain-ai") {
+      const restoreLabel =
+        target.id === "copy-chain-ai-btn" ? "Copy Redirect Chain" : "Copy Chain AI";
       const summary = selectedSummary();
       if (!summary) return;
-      const seq = state.clearSeq;
-      let detail = state.details.get(summary.id);
-      if (!detail) {
-        await loadDetail(summary.id);
-        if (seq !== state.clearSeq) return;
-        detail = state.details.get(summary.id);
+      const chain = collectRedirectChain(summary);
+      if (chain.length < 2) {
+        flashButtonLabel(target, "Failed", restoreLabel);
+        return;
       }
-      if (!detail || detail.__error) {
-        flashButtonLabel(target, "Failed", "Copy AI");
+      const seq = state.clearSeq;
+      const details = await Promise.all(chain.map((s) => ensureDetail(s.id, seq)));
+      if (seq !== state.clearSeq) return;
+      if (details.some((d) => !d)) {
+        flashButtonLabel(target, "Failed", restoreLabel);
         return;
       }
       try {
-        await copyText(buildAiReport(summary, detail));
-        flashButtonLabel(target, "Copied", "Copy AI");
+        const steps = chain.map((s, i) => ({ summary: s, detail: details[i] }));
+        await copyText(buildRedirectChainAiReport(steps));
+        flashButtonLabel(target, "Copied", restoreLabel);
       } catch {
-        flashButtonLabel(target, "Failed", "Copy AI");
+        flashButtonLabel(target, "Failed", restoreLabel);
+      }
+      return;
+    }
+    if (action === "copy-diff-ai") {
+      const restoreLabel = "Copy Diff vs prev";
+      const summary = selectedSummary();
+      const prevSummary = findPreviousSameRoute(summary);
+      if (!summary || !prevSummary) {
+        flashButtonLabel(target, "Failed", restoreLabel);
+        return;
+      }
+      const seq = state.clearSeq;
+      const [prevDetail, currDetail] = await Promise.all([
+        ensureDetail(prevSummary.id, seq),
+        ensureDetail(summary.id, seq),
+      ]);
+      if (seq !== state.clearSeq) return;
+      if (!prevDetail || !currDetail) {
+        flashButtonLabel(target, "Failed", restoreLabel);
+        return;
+      }
+      try {
+        await copyText(buildDiffAiReport(prevSummary, prevDetail, summary, currDetail));
+        flashButtonLabel(target, "Copied", restoreLabel);
+      } catch {
+        flashButtonLabel(target, "Failed", restoreLabel);
+      }
+      return;
+    }
+    if (
+      action === "copy-exception-ai" ||
+      action === "copy-query-ai" ||
+      action === "copy-group-ai" ||
+      action === "copy-explain-ai" ||
+      action === "copy-timeline-ai" ||
+      action === "copy-curl" ||
+      action === "copy-validation-ai"
+    ) {
+      const restoreLabel = action === "copy-curl" ? "Copy cURL" : "Copy AI";
+      const summary = selectedSummary();
+      if (!summary) return;
+      const seq = state.clearSeq;
+      const detail = await ensureDetail(summary.id, seq);
+      if (seq !== state.clearSeq) return;
+      if (!detail) {
+        flashButtonLabel(target, "Failed", restoreLabel);
+        return;
+      }
+      try {
+        let text = "";
+        if (action === "copy-exception-ai") {
+          const excIdx = Number(target.getAttribute("data-exc-idx"));
+          text = buildExceptionAiReport(summary, detail, excIdx);
+        } else if (action === "copy-query-ai") {
+          const qIdx = Number(target.getAttribute("data-q-idx"));
+          text = buildQueryAiReport(summary, detail, qIdx, "slow");
+        } else if (action === "copy-group-ai") {
+          const qIdx = Number(target.getAttribute("data-q-idx"));
+          const kind = target.getAttribute("data-group-kind") === "dup" ? "dup" : "n1";
+          text = buildQueryAiReport(summary, detail, qIdx, kind);
+        } else if (action === "copy-explain-ai") {
+          const qIdx = Number(target.getAttribute("data-q-idx"));
+          text = buildQueryAiReport(summary, detail, qIdx, "explain");
+        } else if (action === "copy-timeline-ai") {
+          text = buildTimelineAiReport(summary, detail);
+        } else if (action === "copy-curl") {
+          text = buildCurlCommand(summary, detail);
+        } else if (action === "copy-validation-ai") {
+          text = buildValidationAiReport(summary, detail);
+        }
+        await copyText(text);
+        flashButtonLabel(target, "Copied", restoreLabel);
+      } catch {
+        flashButtonLabel(target, "Failed", restoreLabel);
       }
       return;
     }

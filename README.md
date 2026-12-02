@@ -92,7 +92,7 @@ Empty optional tabs automatically tuck into the **`+N`** menu so the bar stays c
 | **Mail** | Outbound emails and SMS notifications with recipients, subject, and previews. |
 | **Context** | `laravel::context` key-value pairs attached to the request. |
 
-> Open the **`⋯`** menu in the toolbar to **Pin** a request, **Copy AI** (a clean Markdown summary ready to paste into an AI chat or issue), export **JSON**, or **Clear** history.
+> Press **`Alt+Shift+C`** (or click the sparkle icon in the toolbar bar) anytime to **Copy AI** — a redacted Markdown diagnostic report ready to paste into an AI chat or issue. Open **`⋯`** for **Pin**, **Copy Redirect Chain**, **Copy Diff vs prev**, **JSON** export, or **Clear**, and look for contextual **Copy AI** / **Copy cURL** buttons inside Exceptions, slow/N+1 Queries, `EXPLAIN` plans, Timeline, Request, and Validation Errors.
 
 ---
 
