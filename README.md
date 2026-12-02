@@ -2,7 +2,7 @@
 
 A lightweight developer toolbar for [`laravel-rust`](https://crates.io/crates/laravel-rust) apps — inspect SQL queries, request timelines, logs, Inertia props, cache, session, auth, and more right inside your browser.
 
-![laravel-rs-toolbar Timeline Waterfall running in a Laravel Rust app](https://github.com/CodeWithDennis/laravel-rs-toolbar/raw/main/docs/screenshot-timeline-dark.png)
+![laravel-rs-toolbar — Developer inspector toolbar for Laravel Rust applications](https://github.com/CodeWithDennis/laravel-rs-toolbar/raw/main/docs/social-preview.png)
 
 ## Why Use Toolbar?
 
