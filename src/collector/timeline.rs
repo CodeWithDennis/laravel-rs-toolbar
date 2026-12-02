@@ -123,6 +123,7 @@ enum TimelineEvent {
         bindings_count: usize,
         duplicate: bool,
         repeat_count: usize,
+        n_plus_one: bool,
         parallel: bool,
         joined_transaction: bool,
         read: bool,
@@ -185,6 +186,14 @@ enum TimelineEvent {
     },
 }
 
+#[derive(Clone, Copy)]
+struct QueryEventFlags {
+    duplicate: bool,
+    repeat_count: usize,
+    n_plus_one: bool,
+    parallel: bool,
+}
+
 enum RawTimelinePayload<'a> {
     Span {
         index: usize,
@@ -197,9 +206,7 @@ enum RawTimelinePayload<'a> {
     Query {
         index: usize,
         query: &'a CapturedQuery,
-        duplicate: bool,
-        repeat_count: usize,
-        parallel: bool,
+        flags: QueryEventFlags,
     },
     Message {
         index: usize,
@@ -271,7 +278,7 @@ fn push_span_and_query_items<'a>(
     snapshot: &'a RequestSnapshot,
     items: &mut Vec<RawTimelineItem<'a>>,
 ) {
-    let (dup_flags, repeat_counts) = query_timeline_flags(&snapshot.queries);
+    let query_flags = query_timeline_flags(&snapshot.queries);
     let parallel_flags = parallel_query_flags(&snapshot.queries);
 
     for (idx, span) in snapshot.spans.iter().enumerate() {
@@ -306,9 +313,12 @@ fn push_span_and_query_items<'a>(
             payload: RawTimelinePayload::Query {
                 index: idx,
                 query,
-                duplicate: dup_flags.get(idx).copied().unwrap_or(false),
-                repeat_count: repeat_counts.get(idx).copied().unwrap_or(1),
-                parallel: parallel_flags.get(idx).copied().unwrap_or(false),
+                flags: QueryEventFlags {
+                    duplicate: query_flags.duplicates.get(idx).copied().unwrap_or(false),
+                    repeat_count: query_flags.repeat_counts.get(idx).copied().unwrap_or(1),
+                    n_plus_one: query_flags.n_plus_one.get(idx).copied().unwrap_or(false),
+                    parallel: parallel_flags.get(idx).copied().unwrap_or(false),
+                },
             },
         });
     }
@@ -434,9 +444,7 @@ fn build_timeline_events(snapshot: &RequestSnapshot) -> Vec<TimelineEvent> {
 fn build_query_event(
     index: usize,
     query: &CapturedQuery,
-    duplicate: bool,
-    repeat_count: usize,
-    parallel: bool,
+    flags: QueryEventFlags,
     timing: &EventTiming,
 ) -> TimelineEvent {
     let (op, label) =
@@ -455,9 +463,10 @@ fn build_query_event(
         driver: query.driver.clone(),
         location: query.location.clone(),
         bindings_count: query.bindings.len(),
-        duplicate,
-        repeat_count,
-        parallel,
+        duplicate: flags.duplicate,
+        repeat_count: flags.repeat_count,
+        n_plus_one: flags.n_plus_one,
+        parallel: flags.parallel,
         joined_transaction: query.joined_transaction,
         read: query.read,
     }
@@ -562,10 +571,8 @@ fn into_timeline_event(payload: &RawTimelinePayload<'_>, timing: &EventTiming) -
         RawTimelinePayload::Query {
             index,
             query,
-            duplicate,
-            repeat_count,
-            parallel,
-        } => build_query_event(index, query, duplicate, repeat_count, parallel, timing),
+            flags,
+        } => build_query_event(index, query, flags, timing),
         RawTimelinePayload::Message { index, message } => TimelineEvent::Message {
             order,
             depth,
@@ -594,19 +601,43 @@ fn into_timeline_event(payload: &RawTimelinePayload<'_>, timing: &EventTiming) -
     }
 }
 
-fn query_timeline_flags(queries: &[CapturedQuery]) -> (Vec<bool>, Vec<usize>) {
+const N_PLUS_ONE_THRESHOLD: usize = 3;
+
+struct QueryTimelineFlags {
+    duplicates: Vec<bool>,
+    repeat_counts: Vec<usize>,
+    n_plus_one: Vec<bool>,
+}
+
+fn query_timeline_flags(queries: &[CapturedQuery]) -> QueryTimelineFlags {
     enum Seen {
         Once(usize),
         Many,
     }
 
+    enum SqlBindings<'a> {
+        Single(Vec<&'a str>),
+        Varied,
+    }
+
     let mut dup_flags = vec![false; queries.len()];
     let mut exact: HashMap<(&str, Vec<&str>), Seen> = HashMap::with_capacity(queries.len());
     let mut by_sql: HashMap<&str, usize> = HashMap::with_capacity(queries.len());
+    let mut sql_bindings: HashMap<&str, SqlBindings<'_>> = HashMap::with_capacity(queries.len());
 
     for (idx, query) in queries.iter().enumerate() {
-        *by_sql.entry(query.sql.as_str()).or_insert(0) += 1;
+        let sql = query.sql.as_str();
+        *by_sql.entry(sql).or_insert(0) += 1;
         if let Some(key) = exact_query_key(query) {
+            match sql_bindings.get_mut(sql) {
+                None => {
+                    sql_bindings.insert(sql, SqlBindings::Single(key.1.clone()));
+                }
+                Some(SqlBindings::Single(first_bindings)) if *first_bindings != key.1 => {
+                    sql_bindings.insert(sql, SqlBindings::Varied);
+                }
+                _ => {}
+            }
             match exact.get_mut(&key) {
                 Some(entry) => {
                     if let Seen::Once(first_idx) = *entry {
@@ -619,14 +650,28 @@ fn query_timeline_flags(queries: &[CapturedQuery]) -> (Vec<bool>, Vec<usize>) {
                     exact.insert(key, Seen::Once(idx));
                 }
             }
+        } else {
+            // Opaque bindings cannot be compared for equality, matching `detectNPlusOne`.
+            sql_bindings.insert(sql, SqlBindings::Varied);
         }
     }
 
-    let repeat_counts = queries
-        .iter()
-        .map(|q| by_sql.get(q.sql.as_str()).copied().unwrap_or(1))
-        .collect();
-    (dup_flags, repeat_counts)
+    let mut repeat_counts = Vec::with_capacity(queries.len());
+    let mut n_plus_one = Vec::with_capacity(queries.len());
+    for query in queries {
+        let sql = query.sql.as_str();
+        let count = by_sql.get(sql).copied().unwrap_or(1);
+        let is_n1 = count >= N_PLUS_ONE_THRESHOLD
+            && matches!(sql_bindings.get(sql), Some(SqlBindings::Varied));
+        repeat_counts.push(count);
+        n_plus_one.push(is_n1);
+    }
+
+    QueryTimelineFlags {
+        duplicates: dup_flags,
+        repeat_counts,
+        n_plus_one,
+    }
 }
 
 fn parallel_query_flags(queries: &[CapturedQuery]) -> Vec<bool> {
@@ -1193,5 +1238,39 @@ mod tests {
         assert_eq!(events[4]["status"], 422);
         assert_eq!(events[4]["duration_ms"], 0.0);
         assert_eq!(events[4]["depth"], 0);
+    }
+
+    #[test]
+    fn query_timeline_flags_distinguishes_exact_duplicates_n_plus_one_and_mixed() {
+        let mk = |sql: &str, val: &str| {
+            CapturedQuery::new("sqlite", "sqlite", sql, Duration::from_millis(1))
+                .with_bindings(vec![CapturedBinding::new("i64", Some(val.to_owned()))])
+        };
+
+        let queries = vec![
+            // 3 exact duplicates: duplicate = true, n_plus_one = false
+            mk("SELECT * FROM settings WHERE id = ?", "1"),
+            mk("SELECT * FROM settings WHERE id = ?", "1"),
+            mk("SELECT * FROM settings WHERE id = ?", "1"),
+            // 3 varying bindings: duplicate = false, n_plus_one = true
+            mk("SELECT * FROM posts WHERE user_id = ?", "1"),
+            mk("SELECT * FROM posts WHERE user_id = ?", "2"),
+            mk("SELECT * FROM posts WHERE user_id = ?", "3"),
+            // Mixed [1, 1, 2]: duplicate = [true, true, false], n_plus_one = [true, true, true]
+            mk("SELECT * FROM tags WHERE post_id = ?", "1"),
+            mk("SELECT * FROM tags WHERE post_id = ?", "1"),
+            mk("SELECT * FROM tags WHERE post_id = ?", "2"),
+        ];
+
+        let flags = query_timeline_flags(&queries);
+        assert_eq!(
+            flags.duplicates,
+            vec![true, true, true, false, false, false, true, true, false]
+        );
+        assert_eq!(flags.repeat_counts, vec![3, 3, 3, 3, 3, 3, 3, 3, 3]);
+        assert_eq!(
+            flags.n_plus_one,
+            vec![false, false, false, true, true, true, true, true, true]
+        );
     }
 }

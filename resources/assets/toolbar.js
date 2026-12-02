@@ -646,7 +646,7 @@
           j += 1;
         }
       }
-      return { type: "block_comment", end: j };
+      return { type: "block_comment", end: j, unclosed: depth > 0 };
     }
 
     // Line comment: -- everywhere (on MySQL only when followed by ASCII whitespace/control/EOF);
@@ -670,6 +670,7 @@
       (i === 0 || !/[a-zA-Z0-9_$]/.test(sql[i - 1]))
     ) {
       let j = i + 2;
+      let closed = false;
       while (j < len) {
         if (sql[j] === "\\" && j + 1 < len) {
           j += 2;
@@ -681,17 +682,19 @@
             j += 1;
             continue;
           }
+          closed = true;
           break;
         }
         j += 1;
       }
-      return { type: "string", end: j };
+      return { type: "string", end: j, unclosed: !closed };
     }
 
     // Single-quoted string literal (backslash escape ONLY on MySQL/MariaDB)
     if (ch === "'") {
       let j = i + 1;
       const backslashEsc = dialect === "mysql";
+      let closed = false;
       while (j < len) {
         if (backslashEsc && sql[j] === "\\" && j + 1 < len) {
           j += 2;
@@ -703,17 +706,19 @@
             j += 1;
             continue;
           }
+          closed = true;
           break;
         }
         j += 1;
       }
-      return { type: "string", end: j };
+      return { type: "string", end: j, unclosed: !closed };
     }
 
     // Quoted identifiers ("..." or `...`); on MySQL, "..." may contain \" escapes
     if (ch === '"' || ch === "`") {
       let j = i + 1;
       const backslashEsc = dialect === "mysql" && ch === '"';
+      let closed = false;
       while (j < len) {
         if (backslashEsc && sql[j] === "\\" && j + 1 < len) {
           j += 2;
@@ -725,19 +730,21 @@
             j += 1;
             continue;
           }
+          closed = true;
           break;
         }
         j += 1;
       }
-      return { type: "ident", end: j };
+      return { type: "ident", end: j, unclosed: !closed };
     }
 
     // SQLite bracket-quoted identifiers ([col name])
     if (dialect === "sqlite" && ch === "[") {
       let j = i + 1;
       while (j < len && sql[j] !== "]") j += 1;
-      if (j < len) j += 1;
-      return { type: "ident", end: j };
+      const closed = j < len;
+      if (closed) j += 1;
+      return { type: "ident", end: j, unclosed: !closed };
     }
 
     // Dollar-quoted string ($tag$...$tag$) or positional parameter ($1)
@@ -747,7 +754,7 @@
         if (tag) {
           const endIdx = sql.indexOf(tag, i + tag.length);
           const j = endIdx === -1 ? len : endIdx + tag.length;
-          return { type: "string", end: j };
+          return { type: "string", end: j, unclosed: endIdx === -1 };
         }
       }
       if (next && /\d/.test(next) && (i === 0 || !/[a-zA-Z0-9_$]/.test(sql[i - 1]))) {
@@ -1222,10 +1229,24 @@
     "REVOKE",
     "INTO",
     "COPY",
+    "CALL",
+    "DO",
+    "EXEC",
+    "EXECUTE",
     "PRAGMA",
-    "VACUUM",
+    "SET",
     "ATTACH",
     "DETACH",
+    "VACUUM",
+    "ANALYZE",
+    "LOAD",
+    "EXPLAIN",
+    "PREPARE",
+    "DEALLOCATE",
+    "LOCK",
+    "UNLOCK",
+    "REINDEX",
+    "CLUSTER",
   ]);
 
   function skipBalancedSqlParens(tokens, start) {
@@ -1255,12 +1276,34 @@
 
     while (i < len) {
       const tok = readSqlToken(sql, i, dialect);
-      if (tok.type === "ws" || tok.type === "block_comment" || tok.type === "line_comment") {
+      if (tok.unclosed) return false;
+      const text = sql.slice(i, tok.end);
+      if (tok.type === "block_comment") {
+        if (/^\/\*[Mm]?!/.test(text)) return false;
+        i = tok.end;
+        continue;
+      }
+      if (tok.type === "ws" || tok.type === "line_comment") {
         i = tok.end;
         continue;
       }
       if (seenSemi) return false;
-      const text = sql.slice(i, tok.end);
+      if (dialect !== "postgres" && dialect !== "sqlite") {
+        if (
+          tok.type === "string" &&
+          text.startsWith("'") &&
+          /(?:^|[^\\])(?:\\\\)*\\'/.test(text.slice(1))
+        ) {
+          return false;
+        }
+        if (
+          tok.type === "ident" &&
+          text.startsWith('"') &&
+          /(?:^|[^\\])(?:\\\\)*\\"/.test(text.slice(1))
+        ) {
+          return false;
+        }
+      }
       if (tok.type === "other" && text === ";") {
         seenSemi = true;
         i = tok.end;
@@ -1289,6 +1332,12 @@
     for (let idx = 0; idx < tokens.length; idx += 1) {
       if (tokens[idx].type !== "word") continue;
       const word = tokens[idx].upper;
+      if (
+        word === "REPLACE" &&
+        !(tokens[idx + 1]?.type === "other" && tokens[idx + 1].text === "(")
+      ) {
+        return false;
+      }
       if (EXPLAIN_FORBIDDEN_KEYWORDS.has(word)) return false;
       if (
         word === "FOR" &&
@@ -2696,6 +2745,10 @@
       const hasQueriesTab = Boolean(detail?.collectors?.some((c) => c.id === "queries"));
       const gapBeforeMs = ctx.gapByOrder.get(ev.order) || 0;
       const repeatCount = Number(ev.repeat_count) || 1;
+      const isNPlusOne =
+        typeof ev.n_plus_one === "boolean"
+          ? ev.n_plus_one
+          : repeatCount >= N_PLUS_ONE_THRESHOLD && !ev.duplicate;
       const isSlow = ctx.slowOrders.has(ev.order);
       const bindingsHtml = renderBindingsHtml(resolved.bindings, "tl-bindings");
 
@@ -2715,10 +2768,10 @@
           ? `<span class="badge mono">${esc(resolved.bindingsCount)} ${resolved.bindingsCount === 1 ? "binding" : "bindings"}</span>`
           : "",
         isSlow ? '<span class="badge err">Slow</span>' : "",
-        repeatCount >= N_PLUS_ONE_THRESHOLD
-          ? `<span class="badge err">N+1 (${esc(repeatCount)}×)</span>`
+        isNPlusOne ? `<span class="badge err">N+1 (${esc(repeatCount)}×)</span>` : "",
+        ev.duplicate
+          ? `<span class="badge warn">${!isNPlusOne && repeatCount >= N_PLUS_ONE_THRESHOLD ? `Duplicate (${esc(repeatCount)}×)` : "Duplicate"}</span>`
           : "",
-        ev.duplicate ? '<span class="badge warn">Duplicate</span>' : "",
         ev.parallel ? '<span class="badge info">Parallel</span>' : "",
         resolved.joinedTransaction ? '<span class="badge info">In transaction</span>' : "",
       ]
@@ -3099,14 +3152,18 @@
           const tone = timelineOpTone(ev.op);
           const qNum = queryOrderByOrder.get(ev.order);
           const repeatCount = Number(ev.repeat_count) || 1;
+          const isNPlusOne =
+            typeof ev.n_plus_one === "boolean"
+              ? ev.n_plus_one
+              : repeatCount >= N_PLUS_ONE_THRESHOLD && !ev.duplicate;
           const isSlow = slowOrders.has(ev.order);
           labelText = timelineShortLabel(ev, resolved.sql) || `Query #${qNum}`;
           kindTag = `<span class="tl-kind ${tone}">${esc(ev.op || "SQL")}</span>`;
           if (isSlow) extraBadges += '<span class="tl-mini err">SLOW</span>';
-          if (repeatCount >= N_PLUS_ONE_THRESHOLD) {
+          if (isNPlusOne) {
             extraBadges += `<span class="tl-mini err">${esc(repeatCount)}×</span>`;
           } else if (ev.duplicate) {
-            extraBadges += '<span class="tl-mini warn">DUP</span>';
+            extraBadges += `<span class="tl-mini warn">${repeatCount >= N_PLUS_ONE_THRESHOLD ? `DUP ${esc(repeatCount)}×` : "DUP"}</span>`;
           }
           if (ev.parallel) extraBadges += '<span class="tl-mini info">PAR</span>';
           if (resolved.joinedTransaction) extraBadges += '<span class="tl-mini info">TX</span>';
@@ -3312,9 +3369,17 @@
     let html = "";
     if (inertia) {
       let payloadBytes = 0;
-      try {
-        payloadBytes = estimateUtf8Bytes(JSON.stringify(inertia));
-      } catch {}
+      if (
+        typeof inertia.payload_bytes === "number" &&
+        Number.isFinite(inertia.payload_bytes) &&
+        inertia.payload_bytes >= 0
+      ) {
+        payloadBytes = inertia.payload_bytes;
+      } else {
+        try {
+          payloadBytes = estimateUtf8Bytes(JSON.stringify(inertia));
+        } catch {}
+      }
 
       const props = inertia.props && typeof inertia.props === "object" ? inertia.props : null;
       const errors = !isEmptyValue(inertia.errors)
@@ -4589,14 +4654,14 @@
         state.meta = data.meta;
       }
       const incoming = Array.isArray(data.requests) ? data.requests : [];
-      if (latestId && incoming.length) {
+      if (data.reset === true || !latestId) {
+        state.summaries = incoming.slice(0, MAX_CLIENT_SUMMARIES);
+      } else if (incoming.length) {
         const seen = new Set(incoming.map((r) => r.id));
         state.summaries = [...incoming, ...state.summaries.filter((r) => !seen.has(r.id))].slice(
           0,
           MAX_CLIENT_SUMMARIES,
         );
-      } else if (!latestId) {
-        state.summaries = incoming.slice(0, MAX_CLIENT_SUMMARIES);
       }
 
       const validIds = new Set(state.summaries.map((r) => r.id));

@@ -443,7 +443,7 @@ test("renders waterfall timeline from exact Rust schema with CSP compliance, bad
   rowButtons[3].click();
   const q4Detail = h.panel.querySelector("#tl-detail-4");
   assert.match(q4Detail.textContent, /Gap before \+2\.00ms/);
-  assert.match(q4Detail.textContent, /N\+1 \(3×\)/);
+  assert.match(q4Detail.textContent, /Duplicate \(3×\)/);
   assert.match(q4Detail.textContent, /Parallel/);
   assert.match(q4Detail.textContent, /In transaction/);
 
@@ -1095,4 +1095,95 @@ test("omits colliding inline duration on wide bars, preserves filter across swit
   const activeFilterBtn = h.panel.querySelector('[data-action="tl-filter"].active');
   assert.equal(activeFilterBtn.getAttribute("data-filter"), "span");
   assert.equal(h.panel.querySelectorAll('button[data-action="tl-toggle"]').length, 1);
+});
+
+test("timeline distinguishes 3+ exact-duplicate queries from 3+ varying-binding N+1 queries", async () => {
+  const detail = {
+    id: "req-dup-vs-n1",
+    method: "GET",
+    path: "/dup-vs-n1",
+    status: 200,
+    duration_ms: 40,
+    collectors: [
+      {
+        id: "timeline",
+        label: "Timeline",
+        data: {
+          total_ms: 40,
+          app_ms: 20,
+          sql_ms: 20,
+          sql_wall_ms: 20,
+          events: [
+            {
+              kind: "query",
+              order: 1,
+              query_index: 0,
+              op: "SELECT",
+              label: "settings",
+              sql: "SELECT * FROM settings WHERE key = ?",
+              start_ms: 1,
+              duration_ms: 5,
+              end_ms: 6,
+              depth: 0,
+              connection: "sqlite",
+              driver: "sqlite",
+              bindings_count: 1,
+              duplicate: true,
+              repeat_count: 3,
+              parallel: false,
+              joined_transaction: false,
+              read: true,
+            },
+            {
+              kind: "query",
+              order: 2,
+              query_index: 1,
+              op: "SELECT",
+              label: "posts",
+              sql: "SELECT * FROM posts WHERE user_id = ?",
+              start_ms: 10,
+              duration_ms: 5,
+              end_ms: 15,
+              depth: 0,
+              connection: "sqlite",
+              driver: "sqlite",
+              bindings_count: 1,
+              duplicate: false,
+              repeat_count: 4,
+              parallel: false,
+              joined_transaction: false,
+              read: true,
+            },
+          ],
+        },
+      },
+    ],
+  };
+
+  const h = createToolbarHarness({
+    summaries: [
+      makeSummary("req-dup-vs-n1", { duration_ms: 40, query_count: 2, total_query_ms: 10 }),
+    ],
+    details: { "req-dup-vs-n1": detail },
+  });
+  await flushMicrotasks();
+
+  const rows = h.panel.querySelectorAll('button[data-action="tl-toggle"]');
+  assert.equal(rows.length, 2);
+
+  // Row 0: exact duplicate repeated 3x -> warn "DUP 3×", NOT err N+1
+  assert.match(rows[0].textContent, /DUP 3×/);
+  assert.equal(rows[0].querySelector(".tl-mini.warn")?.textContent, "DUP 3×");
+  assert.equal(rows[0].querySelector(".tl-mini.err"), null);
+
+  rows[0].click();
+  const dupDetail = h.panel.querySelector("#tl-detail-1");
+  assert.match(dupDetail.textContent, /Duplicate \(3×\)/);
+  assert.doesNotMatch(dupDetail.textContent, /N\+1/);
+
+  // Row 1: varying-binding repeat 4x -> err "4×" and "N+1 (4×)"
+  assert.equal(rows[1].querySelector(".tl-mini.err")?.textContent, "4×");
+  rows[1].click();
+  const n1Detail = h.panel.querySelector("#tl-detail-2");
+  assert.match(n1Detail.textContent, /N\+1 \(4×\)/);
 });

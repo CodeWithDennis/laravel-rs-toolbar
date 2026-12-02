@@ -285,6 +285,7 @@ pub(crate) fn extract_inertia_from_html(html: &str) -> (Option<String>, Option<V
         if attr_val.contains("&quot;")
             || attr_val.contains("&#34;")
             || attr_val.contains("&#x22;")
+            || attr_val.contains("&#X22;")
             || attr_val.trim_start().starts_with('{')
         {
             let unescaped = decode_html_attr_entities(attr_val);
@@ -575,5 +576,13 @@ mod tests {
         let html = r#"<pre>const bad = 'data-page="snippet</pre><div id="app" data-page="{&quot;component&quot;:&quot;Users/Index&quot;,&quot;props&quot;:{}}"></div>"#;
         let (component, _) = extract_inertia_from_html(html);
         assert_eq!(component.as_deref(), Some("Users/Index"));
+    }
+
+    #[test]
+    fn extracts_inertia_with_uppercase_hex_quote_entities() {
+        let html = r#"<div id="app" data-page="{&#X22;component&#X22;:&#X22;Billing/Show&#X22;,&#X22;props&#X22;:{}}"></div>"#;
+        let (component, page) = extract_inertia_from_html(html);
+        assert_eq!(component.as_deref(), Some("Billing/Show"));
+        assert!(page.is_some());
     }
 }

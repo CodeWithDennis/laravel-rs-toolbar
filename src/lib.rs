@@ -506,7 +506,7 @@ mod tests {
         for collector in &provider.collectors {
             match collector.id().as_ref() {
                 "timeline" => reg.capture.spans = true,
-                "cache" | "http" | "mail" | "views" => reg.capture.telemetry = true,
+                "cache" | "http_client" | "mail" | "views" => reg.capture.telemetry = true,
                 "messages" => reg.capture.messages = true,
                 _ => {}
             }

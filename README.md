@@ -31,7 +31,7 @@ Or run this from your project folder:
 cargo add laravel-rs-toolbar --features database
 ```
 
-> If your app doesn't use a database, leave off `features = ["database"]`.
+> **Note:** `features = ["database"]` requires a database driver feature (`database-sqlite`, `database-postgres`, or `database-mysql`) to be enabled on `laravel-rust` — or enabled directly on `laravel-rs-toolbar` (e.g. `cargo add laravel-rs-toolbar --features database-sqlite`). Compiling with `database` alone and no driver feature will fail to build. If your app doesn't use a database, leave off `features = ["database"]`.
 
 ### 2. Register the provider in `src/app.rs`
 

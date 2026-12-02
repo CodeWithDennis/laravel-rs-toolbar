@@ -2083,3 +2083,42 @@ async fn infers_default_auth_from_session_or_inertia_redacts_session_id_and_rout
     assert_eq!(route["data"]["uri"], "/reset/{token}");
     assert_eq!(route["data"]["params"], json!([["token", "[redacted]"]]));
 }
+
+#[tokio::test]
+async fn requests_endpoint_signals_reset_when_after_cursor_is_missing() {
+    let app = app_with(&[], ToolbarServiceProvider::default());
+
+    let first = app.get("/page").await;
+    first.assert_ok();
+    let first_id = first.header("x-toolbar-id").unwrap().to_owned();
+
+    // Known cursor returns incremental diff without `reset`.
+    let incremental = app
+        .get(format!("/_toolbar/requests?after={first_id}"))
+        .await
+        .json();
+    assert_eq!(incremental["requests"].as_array().unwrap().len(), 0);
+    assert!(incremental.get("reset").is_none());
+
+    // Unknown cursor (e.g. server restart) returns current profiles with `reset: true`.
+    let stale = app
+        .get("/_toolbar/requests?after=rdeadbeef-999")
+        .await
+        .json();
+    assert_eq!(stale["reset"], true);
+    assert_eq!(stale["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(stale["requests"][0]["id"], first_id);
+
+    // After clearing history, polling with the old cursor returns empty list with `reset: true`.
+    app.delete("/_toolbar/requests")
+        .header("x-toolbar", "1")
+        .header("sec-fetch-site", "same-origin")
+        .await
+        .assert_no_content();
+    let after_clear = app
+        .get(format!("/_toolbar/requests?after={first_id}"))
+        .await
+        .json();
+    assert_eq!(after_clear["reset"], true);
+    assert_eq!(after_clear["requests"].as_array().unwrap().len(), 0);
+}
