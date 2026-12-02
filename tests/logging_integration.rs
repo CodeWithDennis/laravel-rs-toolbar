@@ -6,11 +6,13 @@
 //! `Application::init_logging()` installs a process-global `tracing` subscriber
 //! (and `log` bridge) that can only be initialized once per test binary.
 
+mod common;
+
 use std::time::Duration;
 
+use common::{fetch_detail, find_collector};
 use laravel::Application;
 use laravel::axum::extract::Path;
-use laravel::config::Env;
 #[cfg(feature = "database")]
 use laravel::db;
 use laravel::testing::MakesHttpRequests;
@@ -18,17 +20,6 @@ use serde_json::{Value, json};
 use tracing::Instrument;
 
 use laravel_rust_lens::LensServiceProvider;
-
-const TEST_APP_KEY: &str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-
-fn find_collector<'a>(detail: &'a Value, id: &str) -> &'a Value {
-    detail["collectors"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["id"] == id)
-        .unwrap()
-}
 
 fn register_routes(route: &mut laravel::routing::Router) {
     route.get("/full", || async {
@@ -121,35 +112,11 @@ fn register_routes(route: &mut laravel::routing::Router) {
 }
 
 fn build_app(extra_env: &[(&str, &str)], provider: LensServiceProvider) -> Application {
-    let vars: Vec<(String, String)> = [
-        ("APP_ENV", "local"),
-        ("APP_DEBUG", "true"),
-        ("APP_KEY", TEST_APP_KEY),
-        ("DB_CONNECTION", "sqlite"),
-        ("DATABASE_URL", "sqlite::memory:"),
-        ("LOG_LEVEL", "info"),
-    ]
-    .into_iter()
-    .chain(extra_env.iter().copied())
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .collect();
-
-    let mut env = Env::default();
-    env.set(vars);
-
-    Application::configure()
-        .replace_env(env)
-        .with_providers(move |providers| {
-            providers.add(provider);
-        })
-        .with_routing(|routing, _| {
-            routing.web(register_routes);
-        })
-        .create()
-}
-
-async fn fetch_detail(app: &Application, id: &str) -> Value {
-    app.get(format!("/_lens/requests/{id}")).await.json()
+    let mut env_vars = vec![("LOG_LEVEL", "info")];
+    env_vars.extend_from_slice(extra_env);
+    common::app_with(&env_vars, provider, |routing, _| {
+        routing.web(register_routes);
+    })
 }
 
 fn assert_full_request_messages(detail: &Value) {

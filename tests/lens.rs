@@ -1,5 +1,7 @@
 #![allow(missing_docs)]
 
+mod common;
+
 use std::borrow::Cow;
 use std::future::{Future, ready};
 use std::path::{Path, PathBuf};
@@ -8,12 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use common::{fetch_detail, find_collector};
 use futures_util::stream;
 use laravel::Application;
 use laravel::axum::body::Body;
 use laravel::axum::extract::Path as RoutePath;
 use laravel::axum::http::response::Parts;
-use laravel::config::Env;
 #[cfg(feature = "database")]
 use laravel::db;
 use laravel::http::{Json, Method, Request, Response, StatusCode, header};
@@ -34,8 +36,6 @@ use laravel_rust_lens::{
     LensServiceProvider, LensStore, MailCollector, MessageLevel, MessagesCollector,
     RegisterContext, RequestScope, RouteCollector, TimelineSpan, ViewsCollector,
 };
-
-const TEST_APP_KEY: &str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 #[derive(Debug, Serialize)]
 struct ProbeHit {
@@ -488,10 +488,6 @@ async fn with_lens_logging<F: std::future::IntoFuture>(app: &Application, future
     future.into_future().with_subscriber(subscriber).await
 }
 
-async fn fetch_detail(app: &Application, id: &str) -> Value {
-    app.get(format!("/_lens/requests/{id}")).await.json()
-}
-
 fn assert_page_timeline_events(timeline: &Value) {
     assert_eq!(timeline["badge"]["count"], 1);
     assert_eq!(timeline["data"]["spans"][0]["label"], "load_number");
@@ -548,42 +544,12 @@ fn assert_page_timeline_events(timeline: &Value) {
     assert_eq!(tl_msgs[1]["label"], "hello warn");
 }
 
-fn find_collector<'a>(detail: &'a Value, id: &str) -> &'a Value {
-    detail["collectors"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["id"] == id)
-        .unwrap()
-}
-
 fn app_with(extra_env: &[(&str, &str)], provider: LensServiceProvider) -> Application {
-    let vars: Vec<(String, String)> = [
-        ("APP_ENV", "local"),
-        ("APP_DEBUG", "true"),
-        ("APP_KEY", TEST_APP_KEY),
-        ("DB_CONNECTION", "sqlite"),
-        ("DATABASE_URL", "sqlite::memory:"),
-    ]
-    .into_iter()
-    .chain(extra_env.iter().copied())
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .collect();
-
-    let mut env = Env::default();
-    env.set(vars);
-
-    Application::configure()
-        .replace_env(env)
-        .with_providers(move |providers| {
-            providers.add(provider);
-        })
-        .with_routing(|routing, _| {
-            routing.web(register_web_routes).api(|route| {
-                route.get("/ping", || async { "pong" });
-            });
-        })
-        .create()
+    common::app_with(extra_env, provider, |routing, _| {
+        routing.web(register_web_routes).api(|route| {
+            route.get("/ping", || async { "pong" });
+        });
+    })
 }
 
 #[laravel::test]
