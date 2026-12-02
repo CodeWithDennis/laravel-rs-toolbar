@@ -65,21 +65,10 @@ Visit any page in your browser and the **Toolbar** will appear at the bottom of 
 
 ## What It Can Do
 
-### SQL Queries, N+1 Detection & Inline `EXPLAIN`
-
-See every SQL query your page ran with syntax highlighting, bound values, duration, and clickable Rust `file.rs:line` locations. Repeated queries are automatically grouped into **N+1** and **Duplicate** cards, and read-only `SELECT` queries can be inspected inline with **`Explain`** (highlighting full-table scans).
-
-### Timeline Waterfall
-
-![laravel-rs-toolbar Timeline Waterfall showing spans, SQL, cache, HTTP, and logs](docs/screenshot-timeline.png)
-
-See where your request spent its time in one chronological waterfall — combining SQL queries, cache lookups, outbound HTTP calls, logs, views, and code spans.
-
-### Inertia Views, Session, Auth & Automatic Redaction
-
-![laravel-rs-toolbar Views tab showing Inertia props with automatic redaction](docs/screenshot-views.png)
-
-Inspect Inertia page props, rendered templates, session data, flash messages, and auth state — with sensitive fields automatically scrubbed to `[redacted]`.
+- **SQL Queries, N+1 Detection & Inline `EXPLAIN`** — syntax-highlighted SQL with bound values, duration, clickable Rust `file.rs:line` links, automatic **N+1** and **Duplicate** grouping, and inline **`Explain`** plans highlighting full-table scans.
+- **Request Timeline Waterfall** — one chronological waterfall combining SQL queries, cache lookups, outbound HTTP calls, logs, views, and code spans.
+- **Inertia Views, Session, Auth & Automatic Redaction** — inspect Inertia page props, rendered templates, session data, flash messages, and auth state with sensitive fields automatically scrubbed to `[redacted]`.
+- **Automatic Light & Dark Mode** — adapts automatically to your browser's `prefers-color-scheme` setting.
 
 ---
 
@@ -137,6 +126,24 @@ let users = laravel_rs_toolbar::measure("load_users", async {
 ```
 
 You can also add custom tabs with `.with_collector(...)`, remove built-in tabs with `.without_collector("mail")`, or register all routes upfront for **Browse All Routes** with `laravel_rs_toolbar::register_routes(&app).await`.
+
+---
+
+## Screenshots
+
+### Queries & Inline `EXPLAIN` (Dark Mode)
+
+![laravel-rs-toolbar Queries and EXPLAIN in dark mode](docs/screenshot-dark.png)
+
+### Request Timeline Waterfall (Light & Dark Mode)
+
+![laravel-rs-toolbar Timeline Waterfall in light mode](docs/screenshot-timeline.png)
+
+![laravel-rs-toolbar Timeline Waterfall in dark mode](docs/screenshot-timeline-dark.png)
+
+### Inertia Views, Redirects & Automatic Redaction
+
+![laravel-rs-toolbar Views tab showing Inertia props with automatic redaction](docs/screenshot-views.png)
 
 ---
 
