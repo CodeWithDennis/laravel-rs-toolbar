@@ -63,7 +63,7 @@ Inspect Inertia page payloads (`Initial HTML` vs `XHR`) and rendered templates a
 
 ```toml
 [dependencies]
-laravel-rust-lens = { version = "0.2", features = ["database"] }
+laravel-rust-lens = { version = "0.3", features = ["database"] }
 ```
 
 > Omit `features = ["database"]` if your app does not use a database. Convenience driver features (`database-sqlite`, `database-postgres`, `database-mysql`) are also available if you want Lens to enable the matching `laravel-rust` driver feature.
