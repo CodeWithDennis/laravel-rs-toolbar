@@ -2107,7 +2107,7 @@ test("Timeline renderer displays tracing_span, cache, http, view, and exception 
 // 6. Toolbar pills, history filter, Copy for AI, and Export JSON
 // ---------------------------------------------------------------------------
 
-test("Toolbar renders redirect, user, response size, and env pills, and marks empty optional tabs", async () => {
+test("Toolbar renders compact pills, duration tooltip, collapsed empty tabs (+N), and actions menu (⋯)", async () => {
   const summaries = [
     makeSummary(
       "req-2",
@@ -2115,6 +2115,8 @@ test("Toolbar renders redirect, user, response size, and env pills, and marks em
         { id: "queries", label: "Queries", badge: { count: 2, tone: "default" } },
         { id: "exceptions", label: "Exceptions", badge: { count: 0, tone: "default" } },
         { id: "cache", label: "Cache", badge: { count: 3, tone: "info" } },
+        { id: "auth", label: "Auth" },
+        { id: "mail", label: "Mail" },
       ],
       {
         path: "/dashboard",
@@ -2141,14 +2143,20 @@ test("Toolbar renders redirect, user, response size, and env pills, and marks em
   const h = createLensHarness({
     summaries,
     details: {
-      "req-2": { id: "req-2", collectors: [{ id: "queries", data: { statements: [] } }] },
+      "req-2": {
+        id: "req-2",
+        collectors: [
+          { id: "queries", data: { statements: [] } },
+          { id: "exceptions", data: { exceptions: [] } },
+        ],
+      },
       "req-1": { id: "req-1", collectors: [{ id: "queries", data: { statements: [] } }] },
     },
     meta: {
       app_env: "local",
       app_debug: true,
       laravel_version: "0.4.0",
-      lens_version: "0.2.0",
+      lens_version: "0.3.0",
       active_requests: 1,
       memory_rss_bytes: 52428800,
       uptime_secs: 3725,
@@ -2159,24 +2167,55 @@ test("Toolbar renders redirect, user, response size, and env pills, and marks em
 
   const pills = h.shadow.getElementById("pills");
   assert.match(pills.textContent, /POST \/login \(302\)/);
-  assert.match(pills.textContent, /alice@example\.com/);
-  assert.match(pills.textContent, /12\.5 KB/);
-  assert.match(pills.textContent, /2 SQL · 12\.00ms/);
   assert.match(pills.textContent, /55\.00ms/);
 
-  const envPill = pills.querySelector(".pill-env");
-  assert.ok(envPill);
-  assert.equal(envPill.textContent, "local");
-  const tooltip = envPill.getAttribute("title");
+  const durationPill = pills.querySelector("[data-duration-pill]");
+  assert.ok(durationPill);
+  const tooltip = durationPill.getAttribute("title");
+  assert.match(tooltip, /2 SQL \(12\.00ms\)/);
+  assert.match(tooltip, /12\.5 KB/);
+  assert.match(tooltip, /alice@example\.com/);
+  assert.match(tooltip, /local/);
   assert.match(tooltip, /Laravel 0\.4\.0/);
-  assert.match(tooltip, /Lens 0\.2\.0/);
+  assert.match(tooltip, /Lens 0\.3\.0/);
   assert.match(tooltip, /debug: on/);
   assert.match(tooltip, /RSS: 50\.00 MB/);
   assert.match(tooltip, /up: 1h 2m/);
 
-  // Optional empty tab gets .tab-empty; populated optional tab does not
-  assert.equal(h.shadow.getElementById("tab-exceptions").classList.contains("tab-empty"), true);
-  assert.equal(h.shadow.getElementById("tab-cache").classList.contains("tab-empty"), false);
+  // Populated optional tabs (cache with badge, auth with user_label) stay inline in #tabs;
+  // empty optional tabs (exceptions, mail) collapse into #more-tabs-menu (+2)
+  const tabsEl = h.shadow.getElementById("tabs");
+  const moreBtn = h.shadow.getElementById("more-tabs-btn");
+  const moreMenu = h.shadow.getElementById("more-tabs-menu");
+  assert.ok(tabsEl.querySelector("#tab-cache"));
+  assert.ok(tabsEl.querySelector("#tab-auth"));
+  assert.equal(tabsEl.querySelector("#tab-exceptions"), null);
+  assert.equal(tabsEl.querySelector("#tab-mail"), null);
+  assert.equal(moreBtn.textContent, "+2");
+  assert.equal(moreMenu.hidden, true);
+
+  // Opening +2 shows empty tabs; clicking Exceptions promotes it into #tabs and closes menu
+  moreBtn.click();
+  assert.equal(moreMenu.hidden, false);
+  const excItem = moreMenu.querySelector("#tab-exceptions");
+  assert.ok(excItem);
+  assert.equal(excItem.classList.contains("tab-empty"), true);
+  excItem.click();
+  await flushMicrotasks();
+  assert.equal(moreMenu.hidden, true);
+  assert.ok(tabsEl.querySelector("#tab-exceptions"));
+  assert.equal(moreBtn.textContent, "+1");
+
+  // Actions menu (⋯) toggles open/closed and shows Pinned pill when pinned
+  const actionsBtn = h.shadow.getElementById("actions-menu-btn");
+  const actionsMenu = h.shadow.getElementById("actions-menu");
+  assert.equal(actionsMenu.hidden, true);
+  actionsBtn.click();
+  assert.equal(actionsMenu.hidden, false);
+  h.shadow.getElementById("pin-btn").click();
+  assert.equal(actionsMenu.hidden, true);
+  assert.ok(pills.querySelector(".pill-pin"));
+  assert.equal(actionsBtn.classList.contains("active"), true);
 
   // Clicking redirect pill switches selected request to req-1
   pills.querySelector('[data-action="select-request"][data-id="req-1"]').click();

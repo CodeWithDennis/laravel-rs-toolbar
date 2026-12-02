@@ -348,8 +348,10 @@ test("renders waterfall timeline from exact Rust schema with CSP compliance, bad
   });
   await flushMicrotasks();
 
-  // Toolbar pills and tab badges match exact Rust RequestSummaryItem / Badge schema
-  assert.match(h.shadow.getElementById("pills").textContent, /2 SQL · 61\.00ms/);
+  // Toolbar duration pill, tooltip, and tab badges match exact Rust RequestSummaryItem / Badge schema
+  const durPill = h.shadow.getElementById("pills").querySelector("[data-duration-pill]");
+  assert.match(durPill.textContent, /100\.00ms/);
+  assert.match(durPill.getAttribute("title"), /2 SQL \(61\.00ms\)/);
   const tabBadges = h.shadow.querySelectorAll(".tab-count");
   assert.equal(tabBadges.length, 3);
   assert.equal(tabBadges[0].textContent, "1");

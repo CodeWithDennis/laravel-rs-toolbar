@@ -83,7 +83,16 @@
   const AI_REPORT_MAX_SLOWEST_QUERIES = 5;
   const AI_REPORT_MAX_HTTP_CALLS = 10;
   const AI_REPORT_MAX_MESSAGES = 15;
-  const OPTIONAL_TABS = new Set(["exceptions", "cache", "http_client", "mail", "context"]);
+  const OPTIONAL_TABS = new Set([
+    "exceptions",
+    "views",
+    "cache",
+    "http_client",
+    "session",
+    "auth",
+    "mail",
+    "context",
+  ]);
 
   const storage = {
     get(key) {
@@ -122,6 +131,8 @@
     cacheFilter: "",
     historyFilter: "",
     historyFilterOpen: false,
+    moreTabsOpen: false,
+    actionsMenuOpen: false,
     duplicatesOnly: false,
     nPlusOneOnly: false,
     slowOnly: false,
@@ -133,8 +144,9 @@
     clearSeq: 0,
     listError: null,
     lastTabsHtml: "",
+    lastMoreTabsHtml: "",
     lastPillsHtml: "",
-    lastEnvTooltip: "",
+    lastDurationTooltip: "",
     lastSelectHtml: "",
     lastPanelKey: "",
     lastPanelDetailId: null,
@@ -3710,37 +3722,58 @@
     .mini-btn { appearance: none; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--lens-border-float); background: var(--lens-bg-float); color: var(--lens-fg); font: inherit; font-weight: 500; cursor: pointer; box-shadow: var(--lens-shadow-pill); transition: background-color 150ms ease; }
     .mini-btn:hover { background: var(--lens-bg-hover); }
     .mini-sep { color: var(--lens-fg-muted); opacity: 0.5; }
-    .shell { background: var(--lens-bg); border-top: 1px solid var(--lens-border-float); box-shadow: var(--lens-shadow-bar); }
-    .resizer { height: 6px; cursor: ns-resize; background: transparent; touch-action: none; }
-    .resizer:hover, .resizer:focus-visible { background: var(--lens-accent); opacity: 0.45; outline: none; }
-    .bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 34px; padding: 0 10px; background: var(--lens-bg-bar); }
-    .tabbar { display: flex; align-items: center; height: 32px; padding: 0 10px; background: var(--lens-bg-bar); border-top: 1px solid var(--lens-border); border-bottom: 1px solid transparent; }
-    .shell.open .tabbar { border-bottom-color: var(--lens-border); }
-    .bar-left { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-    .bar-left::-webkit-scrollbar { display: none; }
+    .shell { position: relative; background: var(--lens-bg); border-top: 1px solid var(--lens-border-float); box-shadow: var(--lens-shadow-bar); }
+    .resizer { position: absolute; top: -4px; left: 0; right: 0; height: 7px; z-index: 5; cursor: ns-resize; background: transparent; touch-action: none; }
+    .resizer::after { content: ""; position: absolute; left: 0; right: 0; top: 3px; height: 2px; background: transparent; transition: background-color 120ms ease; }
+    .resizer:hover::after, .resizer:focus-visible::after { background: var(--lens-accent); }
+    .resizer:focus-visible { outline: none; }
+    .bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 36px; padding: 0 10px; background: var(--lens-bg-bar); border-bottom: 1px solid transparent; }
+    .shell.open .bar { border-bottom-color: var(--lens-border); }
+    .bar-left { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
     .bar-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; min-width: 0; }
-    #pills { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+    #pills { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; min-width: 0; }
     .brand { appearance: none; border: none; background: transparent; display: inline-flex; align-items: center; gap: 6px; font: inherit; font-weight: 600; color: var(--lens-fg); padding: 4px; border-radius: 6px; cursor: pointer; flex-shrink: 0; }
     .brand:hover { background: var(--lens-bg-hover); }
     .dot { width: 8px; height: 8px; border-radius: 999px; background: var(--lens-accent); display: inline-block; flex-shrink: 0; }
-    .tabs { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+    .tabs-wrap { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; }
+    .tabs { display: flex; align-items: center; gap: 2px; flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
     .tabs::-webkit-scrollbar { display: none; }
-    .tab { appearance: none; border: none; background: transparent; color: var(--lens-fg-muted); font: inherit; font-weight: 500; padding: 4px 8px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; flex-shrink: 0; }
-    .tab:hover, .tab.active { background: var(--lens-bg-hover); color: var(--lens-fg); }
-    .shell.open .tab.active { box-shadow: inset 0 -2px 0 var(--lens-accent); border-radius: 6px 6px 2px 2px; }
-    .tab:focus-visible, .icon-btn:focus-visible, .badge-btn:focus-visible, .copy-btn:focus-visible, .seg-btn:focus-visible, .tl-detail .q-sql:focus-visible, .details-body:focus-visible, .brand:focus-visible, .mini-btn:focus-visible, .select:focus-visible, .lens-details summary:focus-visible, .pill-btn:focus-visible, .loc-link:focus-visible { outline: 2px solid var(--lens-accent); outline-offset: -1px; }
-    .tab-count { font-size: 10px; padding: 0 5px; border-radius: 999px; background: var(--lens-bg-muted); color: var(--lens-fg-muted); font-variant-numeric: tabular-nums; }
+    .tabs.overflow-right { mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
+    .tabs.overflow-left { mask-image: linear-gradient(to right, transparent, #000 24px); -webkit-mask-image: linear-gradient(to right, transparent, #000 24px); }
+    .tabs.overflow-left.overflow-right { mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent); -webkit-mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent); }
+    .more-tabs-wrap, .bar-menu-wrap { position: relative; flex-shrink: 0; }
+    .more-tabs-btn { color: var(--lens-fg-muted); font-size: 11px; padding: 4px 7px; }
+    .more-tabs-btn.active { background: var(--lens-bg-hover); color: var(--lens-fg); }
+    .bar-menu { position: absolute; bottom: calc(100% + 6px); min-width: 148px; padding: 4px; border-radius: 8px; border: 1px solid var(--lens-border-float); background: var(--lens-bg-float); box-shadow: var(--lens-shadow-pill); z-index: 20; display: flex; flex-direction: column; gap: 1px; }
+    .more-tabs-menu { left: 0; }
+    .actions-menu { right: 0; }
+    .bar-menu-item { appearance: none; border: none; background: transparent; color: var(--lens-fg); font: inherit; font-size: 12px; font-weight: 500; text-align: left; padding: 5px 8px; border-radius: 5px; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 10px; white-space: nowrap; }
+    .bar-menu-item:hover { background: var(--lens-bg-hover); }
+    .bar-menu-item:focus-visible { outline: 2px solid var(--lens-accent); outline-offset: -1px; }
+    .bar-menu-item.active { color: var(--lens-fg); }
+    .bar-menu-item.active::after { content: ""; width: 6px; height: 6px; border-radius: 999px; background: var(--lens-accent); flex-shrink: 0; }
+    .bar-menu-item.danger:hover { background: var(--lens-err-bg); color: var(--lens-err-fg); }
+    .bar-menu-sep { height: 1px; margin: 3px 4px; background: var(--lens-border); }
+    .tab { appearance: none; border: none; background: transparent; color: var(--lens-fg-muted); font: inherit; font-weight: 500; height: 24px; line-height: 1; padding: 0 8px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; flex-shrink: 0; }
+    .tab:hover { background: color-mix(in srgb, var(--lens-bg-hover) 65%, transparent); color: var(--lens-fg); }
+    .tab.active { background: var(--lens-bg-hover); color: var(--lens-fg); }
+    .tab:focus-visible, .icon-btn:focus-visible, .badge-btn:focus-visible, .copy-btn:focus-visible, .seg-btn:focus-visible, .tl-detail .q-sql:focus-visible, .details-body:focus-visible, .brand:focus-visible, .mini-btn:focus-visible, .select:focus-visible, .lens-details summary:focus-visible, .pill-btn:focus-visible, .pill-pin:focus-visible, .loc-link:focus-visible { outline: 2px solid var(--lens-accent); outline-offset: -1px; }
+    .tab-count { display: inline-flex; align-items: center; justify-content: center; height: 15px; line-height: 1; font-size: 10px; padding: 0 5px; border-radius: 999px; background: var(--lens-bg-muted); color: var(--lens-fg-muted); font-variant-numeric: tabular-nums; }
     .tab-count.warn { background: var(--lens-warn-bg); color: var(--lens-warn-fg); }
     .tab-count.err { background: var(--lens-err-bg); color: var(--lens-err-fg); }
     .tab-count.info { background: var(--lens-info-bg); color: var(--lens-info-fg); }
     .pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 6px; background: var(--lens-bg-muted); color: var(--lens-fg-muted); font-size: 11px; white-space: nowrap; }
     .pill strong { color: var(--lens-fg); font-weight: 600; }
-    .select { background-color: var(--lens-bg-muted); color: var(--lens-fg); border: 1px solid var(--lens-border); border-radius: 6px; height: 24px; padding: 0 6px; font: inherit; font-size: 11px; line-height: 22px; max-width: min(320px, 34vw); cursor: pointer; }
+    .select-wrap { position: relative; display: inline-flex; align-items: center; min-width: 0; }
+    .select { appearance: none; -webkit-appearance: none; background-color: var(--lens-bg-muted); color: var(--lens-fg); border: 1px solid var(--lens-border); border-radius: 6px; height: 24px; padding: 0 24px 0 8px; font: inherit; font-size: 11px; line-height: 22px; max-width: min(240px, 26vw); cursor: pointer; text-overflow: ellipsis; }
     .select:hover { background-color: var(--lens-bg-hover); }
-    .icon-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; height: 24px; border: 1px solid var(--lens-border); background: var(--lens-bg-muted); color: var(--lens-fg-muted); border-radius: 6px; padding: 0 8px; font: inherit; font-size: 11px; cursor: pointer; flex-shrink: 0; }
+    .select-chevron { position: absolute; right: 7px; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--lens-fg-muted); flex-shrink: 0; }
+    .select-wrap:hover .select-chevron { color: var(--lens-fg); }
+    .icon-btn { position: relative; appearance: none; display: inline-flex; align-items: center; justify-content: center; height: 24px; border: 1px solid var(--lens-border); background: var(--lens-bg-muted); color: var(--lens-fg-muted); border-radius: 6px; padding: 0 8px; font: inherit; font-size: 11px; cursor: pointer; flex-shrink: 0; }
     .icon-btn:hover { background: var(--lens-bg-hover); color: var(--lens-fg); }
-    .icon-btn.active { border-color: var(--lens-accent); color: var(--lens-accent-fg); }
-    .panel { overflow: auto; overscroll-behavior: contain; padding: 10px 12px; background: var(--lens-bg); max-height: calc(100dvh - 82px); }
+    .icon-btn.active { background: var(--lens-bg-hover); color: var(--lens-fg); }
+    .icon-btn.active::after { content: ""; position: absolute; top: 3px; right: 3px; width: 5px; height: 5px; border-radius: 999px; background: var(--lens-accent); pointer-events: none; }
+    .panel { overflow: auto; overscroll-behavior: contain; padding: 10px 12px; background: var(--lens-bg); max-height: calc(100dvh - 44px); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
     .empty { color: var(--lens-fg-muted); padding: 20px 8px; text-align: center; }
     .err-box { border: 1px solid var(--lens-err-fg); background: var(--lens-err-bg); color: var(--lens-err-fg); border-radius: 8px; padding: 10px 12px; }
@@ -3947,7 +3980,9 @@
     .tab:hover, .tab.active { opacity: 1; }
     .pill-btn { appearance: none; border: 1px solid var(--lens-border); cursor: pointer; font: inherit; font-size: 11px; color: var(--lens-info-fg); background: var(--lens-info-bg); }
     .pill-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--lens-info-fg) 20%, transparent); }
-    .pill-env { text-transform: uppercase; letter-spacing: 0.03em; font-size: 10px; font-weight: 600; }
+    .pill-pin { appearance: none; border: 1px solid var(--lens-border); cursor: pointer; font: inherit; font-size: 11px; font-weight: 500; color: var(--lens-fg); background: var(--lens-bg-muted); }
+    .pill-pin::before { content: ""; width: 6px; height: 6px; border-radius: 999px; background: var(--lens-accent); flex-shrink: 0; }
+    .pill-pin:hover { background: var(--lens-bg-hover); }
     .history-filter-input { width: 136px; flex-shrink: 0; }
     .muted { color: var(--lens-fg-muted); }
     .q-summary-right { display: flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; }
@@ -3998,11 +4033,9 @@
     .session-info { border-color: var(--lens-info-fg); background: var(--lens-info-bg); }
     .http-err { margin-top: 6px; padding: 6px 8px; font-size: 11px; }
     .mail-kv { margin-top: 6px; }
-    @media (prefers-reduced-motion: reduce) { .mini-btn, .q-row, .seg-btn, .tl-row-event { transition: none; } .q-group, .q-group * { transition: none !important; } }
-    @media (max-width: 1180px) { .pill-user, .pill-size, .pill-env { display: none; } }
-    @media (max-width: 960px) { .pill { display: none; } }
-    @media (max-width: 720px) { .split { grid-template-columns: 1fr; } .select { max-width: 150px; } .history-filter-input { width: 100px; } .tl-ruler, .tl-row { grid-template-columns: minmax(120px, 160px) 1fr 68px; gap: 6px; } .tl-start, .tl-sub, .tl-tick.q1, .tl-tick.q3 { display: none; } .tl-text.has-sub { max-width: none; } .tl-name { --tl-indent: 8px; } }
-    @media (max-width: 640px) { #copy-ai-btn, #export-json-btn, #pin-btn { display: none; } }
+    @media (prefers-reduced-motion: reduce) { .mini-btn, .q-row, .seg-btn, .tl-row-event, .resizer::after { transition: none; } .q-group, .q-group * { transition: none !important; } }
+    @media (max-width: 960px) { .pill-duration { display: none; } }
+    @media (max-width: 720px) { .split { grid-template-columns: 1fr; } .pill { display: none; } .select { max-width: 150px; } .history-filter-input { width: 100px; } .tl-ruler, .tl-row { grid-template-columns: minmax(120px, 160px) 1fr 68px; gap: 6px; } .tl-start, .tl-sub, .tl-tick.q1, .tl-tick.q3 { display: none; } .tl-text.has-sub { max-width: none; } .tl-name { --tl-indent: 8px; } }
     @media (max-width: 520px) { .brand-label { display: none; } .history-filter-input { width: 76px; } .select { max-width: 84px; } .tl-inline-val, .tl-tick.q2 { display: none; } }
   `;
 
@@ -4043,22 +4076,35 @@
       <div class="bar">
         <div class="bar-left">
           <button type="button" class="brand" id="brand-btn" data-action="toggle-open" title="Toggle Lens (Alt+Shift+L)" aria-label="Toggle Laravel Rust Lens" aria-expanded="false"><span class="dot"></span><span class="brand-label">Lens</span></button>
-          <div id="pills"></div>
+          <div class="tabs-wrap">
+            <div class="tabs" id="tabs" role="tablist" aria-label="Lens collectors"></div>
+            <div class="more-tabs-wrap" id="more-tabs-wrap" hidden>
+              <button type="button" class="tab more-tabs-btn" id="more-tabs-btn" data-action="toggle-more-tabs" aria-haspopup="menu" aria-expanded="false" aria-controls="more-tabs-menu" title="Show empty tabs"></button>
+              <div class="bar-menu more-tabs-menu" id="more-tabs-menu" role="menu" aria-label="Empty collectors" hidden></div>
+            </div>
+          </div>
         </div>
         <div class="bar-right">
+          <div id="pills"></div>
           <button type="button" class="icon-btn" id="history-filter-btn" data-action="toggle-history-filter" title="Filter captured requests" aria-label="Filter captured requests" aria-expanded="false" aria-controls="history-filter-input" hidden><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg></button>
           <input type="search" class="filter-input history-filter-input" id="history-filter-input" data-action="filter-history" placeholder="Filter GET, 5xx, /path…" aria-label="Filter request history" hidden />
-          <select class="select mono" id="req-select" aria-label="Select captured request" hidden></select>
-          <button type="button" class="icon-btn" id="pin-btn" data-action="toggle-pin" title="Pin selected request (pause auto-follow)" aria-label="Pin selected request" aria-pressed="false" hidden>Pin</button>
-          <button type="button" class="icon-btn" id="copy-ai-btn" data-action="copy-ai" title="Copy Markdown diagnostic report for AI / GitHub issues" aria-live="polite" hidden>Copy AI</button>
-          <button type="button" class="icon-btn" id="export-json-btn" data-action="export-json" title="Download request profile as JSON" hidden>JSON</button>
-          <button type="button" class="icon-btn" data-action="clear" title="Clear request history">Clear</button>
+          <span class="select-wrap" id="req-select-wrap" hidden>
+            <select class="select mono" id="req-select" aria-label="Select captured request" hidden></select>
+            <svg class="select-chevron" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg>
+          </span>
+          <div class="bar-menu-wrap" id="actions-menu-wrap">
+            <button type="button" class="icon-btn" id="actions-menu-btn" data-action="toggle-actions-menu" title="More actions (Pin, Copy AI, JSON, Clear)" aria-label="More actions" aria-haspopup="menu" aria-expanded="false" aria-controls="actions-menu">⋯</button>
+            <div class="bar-menu actions-menu" id="actions-menu" role="menu" aria-label="Request actions" hidden>
+              <button type="button" class="bar-menu-item" id="pin-btn" role="menuitemcheckbox" data-action="toggle-pin" title="Pin selected request (pause auto-follow)" aria-label="Pin selected request" aria-checked="false" aria-pressed="false" hidden>Pin</button>
+              <button type="button" class="bar-menu-item" id="copy-ai-btn" role="menuitem" data-action="copy-ai" title="Copy Markdown diagnostic report for AI / GitHub issues" aria-live="polite" hidden>Copy AI</button>
+              <button type="button" class="bar-menu-item" id="export-json-btn" role="menuitem" data-action="export-json" title="Download request profile as JSON" hidden>JSON</button>
+              <div class="bar-menu-sep" id="actions-menu-sep" role="separator" hidden></div>
+              <button type="button" class="bar-menu-item danger" role="menuitem" data-action="clear" title="Clear request history">Clear</button>
+            </div>
+          </div>
           <button type="button" class="icon-btn" id="toggle-btn" data-action="toggle-open" aria-label="Expand Lens" aria-expanded="false">▲</button>
           <button type="button" class="icon-btn" data-action="minimize" title="Minimize to bottom-left corner" aria-label="Minimize Lens">↙</button>
         </div>
-      </div>
-      <div class="tabbar">
-        <div class="tabs" id="tabs" role="tablist" aria-label="Lens collectors"></div>
       </div>
       <div class="panel" id="panel" role="tabpanel" hidden></div>
     </div>
@@ -4071,10 +4117,17 @@
     resizer: shadow.getElementById("resizer"),
     brandBtn: shadow.getElementById("brand-btn"),
     tabs: shadow.getElementById("tabs"),
+    moreTabsWrap: shadow.getElementById("more-tabs-wrap"),
+    moreTabsBtn: shadow.getElementById("more-tabs-btn"),
+    moreTabsMenu: shadow.getElementById("more-tabs-menu"),
     pills: shadow.getElementById("pills"),
     historyFilterBtn: shadow.getElementById("history-filter-btn"),
     historyFilterInput: shadow.getElementById("history-filter-input"),
+    selectWrap: shadow.getElementById("req-select-wrap"),
     select: shadow.getElementById("req-select"),
+    actionsMenuBtn: shadow.getElementById("actions-menu-btn"),
+    actionsMenu: shadow.getElementById("actions-menu"),
+    actionsMenuSep: shadow.getElementById("actions-menu-sep"),
     pinBtn: shadow.getElementById("pin-btn"),
     copyAiBtn: shadow.getElementById("copy-ai-btn"),
     exportJsonBtn: shadow.getElementById("export-json-btn"),
@@ -4108,6 +4161,7 @@
   function buildMetaTooltip(meta) {
     if (!meta || typeof meta !== "object") return "";
     const parts = [];
+    if (meta.app_env) parts.push(meta.app_env);
     if (meta.laravel_version) parts.push(`Laravel ${meta.laravel_version}`);
     if (meta.lens_version) parts.push(`Lens ${meta.lens_version}`);
     if (typeof meta.app_debug === "boolean") parts.push(`debug: ${meta.app_debug ? "on" : "off"}`);
@@ -4116,6 +4170,21 @@
       parts.push(`RSS: ${formatBytes(meta.memory_rss_bytes)}`);
     }
     if (typeof meta.uptime_secs === "number") parts.push(`up: ${formatUptime(meta.uptime_secs)}`);
+    return parts.join(" · ");
+  }
+
+  function buildDurationTooltip(summary, meta) {
+    const parts = [];
+    if (summary) {
+      if (Number(summary.query_count) > 0 || Number(summary.total_query_ms) > 0) {
+        parts.push(`${summary.query_count} SQL (${formatMs(summary.total_query_ms)})`);
+      }
+      if (Number(summary.response_bytes) > 0) parts.push(formatBytes(summary.response_bytes));
+      if (summary.inertia_component) parts.push(`Inertia ${summary.inertia_component}`);
+      if (summary.user_label) parts.push(summary.user_label);
+    }
+    const metaInfo = buildMetaTooltip(meta);
+    if (metaInfo) parts.push(metaInfo);
     return parts.join(" · ");
   }
 
@@ -4623,6 +4692,14 @@
     el.resizer.setAttribute("aria-valuenow", String(Math.round(state.height)));
   }
 
+  function syncTabsOverflow() {
+    const sw = Number(el.tabs.scrollWidth) || 0;
+    const cw = Number(el.tabs.clientWidth) || 0;
+    const sl = Number(el.tabs.scrollLeft) || 0;
+    el.tabs.classList.toggle("overflow-left", sl > 2);
+    el.tabs.classList.toggle("overflow-right", sw - cw - sl > 2);
+  }
+
   function render() {
     syncTheme();
     syncHostPosition();
@@ -4654,14 +4731,25 @@
     el.toggleBtn.setAttribute("aria-expanded", String(state.open));
     el.brandBtn?.setAttribute("aria-expanded", String(state.open));
 
-    const tabsHtml = collectors
-      .map((c) => {
-        const isCurrent = state.tab === c.id;
+    const visibleTabs = [];
+    const collapsedTabs = [];
+    for (const c of collectors) {
+      const isCurrent = state.tab === c.id;
+      const badgeCount = typeof c.badge === "number" ? c.badge : c.badge?.count;
+      const hasBadge = typeof badgeCount === "number" && badgeCount > 0;
+      const hasAuthUser = c.id === "auth" && Boolean(summary?.user_label);
+      const isEmptyOptional = OPTIONAL_TABS.has(c.id) && !hasBadge && !hasAuthUser;
+      if (isEmptyOptional && !isCurrent) {
+        collapsedTabs.push(c);
+      } else {
+        visibleTabs.push({ c, isCurrent, badgeCount, isEmptyOptional });
+      }
+    }
+
+    const tabsHtml = visibleTabs
+      .map(({ c, isCurrent, badgeCount, isEmptyOptional }) => {
         const isSelected = state.open && isCurrent;
-        const badgeCount = typeof c.badge === "number" ? c.badge : c.badge?.count;
         const tone = typeof c.badge === "object" && c.badge ? badgeToneClass(c.badge.tone) : "";
-        const isEmptyOptional =
-          OPTIONAL_TABS.has(c.id) && !(typeof badgeCount === "number" && badgeCount > 0);
         const badge =
           typeof badgeCount === "number"
             ? `<span class="tab-count ${tone}">${esc(badgeCount)}</span>`
@@ -4678,6 +4766,30 @@
         el.tabs.querySelector(`[data-tab="${CSS.escape(focusedTab)}"]`)?.focus();
       }
     }
+    syncTabsOverflow();
+
+    if (!collapsedTabs.length) {
+      state.moreTabsOpen = false;
+    }
+    el.moreTabsWrap.hidden = !collapsedTabs.length;
+    el.moreTabsBtn.textContent = collapsedTabs.length ? `+${collapsedTabs.length}` : "";
+    el.moreTabsBtn.classList.toggle("active", state.moreTabsOpen);
+    el.moreTabsBtn.setAttribute("aria-expanded", String(state.moreTabsOpen));
+    el.moreTabsBtn.title = collapsedTabs.length
+      ? `${collapsedTabs.length} empty ${collapsedTabs.length === 1 ? "tab" : "tabs"}: ${collapsedTabs.map((c) => c.label).join(", ")}`
+      : "";
+    el.moreTabsMenu.hidden = !collapsedTabs.length || !state.moreTabsOpen;
+
+    const moreTabsHtml = collapsedTabs
+      .map(
+        (c) =>
+          `<button type="button" id="tab-${esc(c.id)}" class="bar-menu-item tab-empty" role="menuitem" data-tab="${esc(c.id)}"><span>${esc(c.label)}</span></button>`,
+      )
+      .join("");
+    if (moreTabsHtml !== state.lastMoreTabsHtml) {
+      el.moreTabsMenu.innerHTML = moreTabsHtml;
+      state.lastMoreTabsHtml = moreTabsHtml;
+    }
 
     if (activeMeta) {
       el.panel.setAttribute("aria-labelledby", `tab-${activeMeta.id}`);
@@ -4689,50 +4801,39 @@
       ? `<span class="badge err">${esc(state.listError)}</span>`
       : '<span class="pill">Waiting for requests…</span>';
 
-    const envTooltip = summary && state.meta?.app_env ? buildMetaTooltip(state.meta) : "";
+    const durationTooltip = summary ? buildDurationTooltip(summary, state.meta) : "";
     if (summary) {
-      const envPill = state.meta?.app_env
-        ? `<span class="pill pill-env mono" data-env-pill>${esc(state.meta.app_env)}</span>`
-        : "";
       const redirectInHistory = Boolean(
         summary.redirect_from && state.summaries.some((r) => r.id === summary.redirect_from),
       );
       const redirectPill =
         summary.redirect_from_label && summary.redirect_from
           ? redirectInHistory
-            ? `<button type="button" class="pill pill-btn mono" data-action="select-request" data-id="${esc(summary.redirect_from)}" title="Redirected from ${esc(summary.redirect_from_label)} — click to inspect">↪ ${esc(truncateStr(summary.redirect_from_label, 32))}</button>`
-            : `<button type="button" class="pill pill-btn mono" disabled title="Redirect request is no longer in history">↪ ${esc(truncateStr(summary.redirect_from_label, 32))}</button>`
+            ? `<button type="button" class="pill pill-btn mono" data-action="select-request" data-id="${esc(summary.redirect_from)}" title="Redirected from ${esc(summary.redirect_from_label)} — click to inspect">↪ ${esc(truncateStr(summary.redirect_from_label, 28))}</button>`
+            : `<button type="button" class="pill pill-btn mono" disabled title="Redirect request is no longer in history">↪ ${esc(truncateStr(summary.redirect_from_label, 28))}</button>`
           : "";
-      const userPill = summary.user_label
-        ? `<span class="pill pill-user" title="Authenticated user"><strong>${esc(truncateStr(summary.user_label, 28))}</strong></span>`
+      const pinnedPill = state.pinned
+        ? '<button type="button" class="pill pill-pin" data-action="toggle-pin" title="Pinned (auto-follow paused) — click to unpin">Pinned</button>'
         : "";
-      const sizePill =
-        Number(summary.response_bytes) > 0
-          ? `<span class="pill pill-size mono" title="Response size">${esc(formatBytes(summary.response_bytes))}</span>`
-          : "";
       pillsHtml = `
         ${redirectPill}
-        ${userPill}
-        ${summary.inertia_component ? `<span class="pill">Inertia <strong>${esc(summary.inertia_component)}</strong></span>` : ""}
-        <span class="pill mono"><strong>${esc(summary.query_count)}</strong> SQL · ${formatMs(summary.total_query_ms)}</span>
-        ${sizePill}
-        <span class="pill mono"><strong>${formatMs(summary.duration_ms)}</strong></span>
-        ${envPill}
+        ${pinnedPill}
+        <span class="pill pill-duration mono" data-duration-pill><strong>${formatMs(summary.duration_ms)}</strong></span>
       `;
     }
 
     if (pillsHtml !== state.lastPillsHtml) {
       el.pills.innerHTML = pillsHtml;
       state.lastPillsHtml = pillsHtml;
-      state.lastEnvTooltip = "";
+      state.lastDurationTooltip = "";
     }
-    if (summary && state.meta?.app_env) {
-      const nextTooltip = envTooltip || state.meta.app_env;
-      if (nextTooltip !== state.lastEnvTooltip) {
-        const envEl = el.pills.querySelector("[data-env-pill]");
-        if (envEl) envEl.setAttribute("title", nextTooltip);
-        state.lastEnvTooltip = nextTooltip;
+    if (summary && durationTooltip !== state.lastDurationTooltip) {
+      const durEl = el.pills.querySelector("[data-duration-pill]");
+      if (durEl) {
+        if (durationTooltip) durEl.setAttribute("title", durationTooltip);
+        else durEl.removeAttribute("title");
       }
+      state.lastDurationTooltip = durationTooltip;
     }
 
     el.historyFilterBtn.hidden = !summary;
@@ -4746,9 +4847,15 @@
       el.historyFilterInput.value = state.historyFilter;
     }
 
+    el.selectWrap.hidden = !summary;
     el.select.hidden = !summary;
+    el.actionsMenuBtn.classList.toggle("active", state.actionsMenuOpen || state.pinned);
+    el.actionsMenuBtn.setAttribute("aria-expanded", String(state.actionsMenuOpen));
+    el.actionsMenu.hidden = !state.actionsMenuOpen;
+    el.actionsMenuSep.hidden = !summary;
     el.pinBtn.hidden = !summary;
     el.pinBtn.classList.toggle("active", state.pinned);
+    el.pinBtn.setAttribute("aria-checked", String(state.pinned));
     el.pinBtn.setAttribute("aria-pressed", String(state.pinned));
     el.pinBtn.textContent = state.pinned ? "Pinned" : "Pin";
     el.copyAiBtn.hidden = !summary;
@@ -4852,13 +4959,22 @@
     el.panel.scrollTop = prevScroll;
   }
 
+  function closeMenus() {
+    const changed = state.moreTabsOpen || state.actionsMenuOpen;
+    state.moreTabsOpen = false;
+    state.actionsMenuOpen = false;
+    return changed;
+  }
+
   function toggleOpen(force) {
+    closeMenus();
     state.open = typeof force === "boolean" ? force : !state.open;
     storage.set(STORAGE.open, String(state.open));
     render();
   }
 
   function toggleMinimized(force, manageFocus = false) {
+    closeMenus();
     state.minimized = typeof force === "boolean" ? force : !state.minimized;
     storage.set(STORAGE.minimized, String(state.minimized));
     render();
@@ -4869,6 +4985,13 @@
   }
 
   function handleShortcut(e) {
+    if (e.key === "Escape" && (state.moreTabsOpen || state.actionsMenuOpen)) {
+      const returnFocusTo = state.moreTabsOpen ? el.moreTabsBtn : el.actionsMenuBtn;
+      closeMenus();
+      render();
+      returnFocusTo?.focus?.();
+      return;
+    }
     if (e.repeat || !e.altKey || !e.shiftKey || e.code !== "KeyL") return;
     const active = e.composedPath?.()[0] || document.activeElement;
     const tag = active?.tagName;
@@ -4899,19 +5022,54 @@
     });
   }
 
+  document.addEventListener?.("click", (e) => {
+    if (e.target === host) return;
+    if (closeMenus()) render();
+  });
+
   el.restore.addEventListener("click", () => toggleMinimized(false, true));
 
   shadow.addEventListener("click", async (e) => {
+    const insideMore = Boolean(e.target?.closest?.("#more-tabs-wrap"));
+    const insideActions = Boolean(e.target?.closest?.("#actions-menu-wrap"));
     const target = e.target.closest(
       "[data-action], [data-tab], [data-copy-idx], [data-copy-runnable-idx]",
     );
-    if (!target) return;
+    if (!target) {
+      let changed = false;
+      if (state.moreTabsOpen && !insideMore) {
+        state.moreTabsOpen = false;
+        changed = true;
+      }
+      if (state.actionsMenuOpen && !insideActions) {
+        state.actionsMenuOpen = false;
+        changed = true;
+      }
+      if (changed) render();
+      return;
+    }
 
     const action = target.getAttribute("data-action");
+    if (action === "toggle-more-tabs") {
+      state.moreTabsOpen = !state.moreTabsOpen;
+      state.actionsMenuOpen = false;
+      render();
+      return;
+    }
+    if (action === "toggle-actions-menu") {
+      state.actionsMenuOpen = !state.actionsMenuOpen;
+      state.moreTabsOpen = false;
+      render();
+      return;
+    }
+    if (!insideMore && state.moreTabsOpen) state.moreTabsOpen = false;
+    if (!insideActions && state.actionsMenuOpen) state.actionsMenuOpen = false;
+
     if (action === "toggle-open") return toggleOpen();
     if (action === "minimize") return toggleMinimized(true, true);
     if (action === "toggle-pin") {
       state.pinned = !state.pinned;
+      state.actionsMenuOpen = false;
       render();
       return;
     }
@@ -5237,6 +5395,7 @@
         state.routesFilter = "";
         state.historyFilter = "";
         state.historyFilterOpen = false;
+        closeMenus();
         state.duplicatesOnly = false;
         state.nPlusOneOnly = false;
         state.slowOnly = false;
@@ -5245,8 +5404,9 @@
         state.timelineSort = "order";
         state.timelineExpandedKey = null;
         state.lastTabsHtml = "";
+        state.lastMoreTabsHtml = "";
         state.lastPillsHtml = "";
-        state.lastEnvTooltip = "";
+        state.lastDurationTooltip = "";
         state.lastSelectHtml = "";
         state.lastPanelKey = "";
         state.lastPanelDetailId = null;
@@ -5260,6 +5420,7 @@
 
     const tab = target.getAttribute("data-tab");
     if (tab) {
+      closeMenus();
       if (state.open && state.tab === tab) {
         toggleOpen(false);
       } else {
@@ -5352,6 +5513,7 @@
     }
   });
 
+  el.tabs.addEventListener("scroll", syncTabsOverflow, { passive: true });
   el.tabs.addEventListener("keydown", (e) => {
     if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
     const tabs = Array.from(el.tabs.querySelectorAll('[role="tab"]'));
@@ -5407,6 +5569,7 @@
     state.height = clampHeight(state.height);
     if (state.open) el.panel.style.height = `${state.height}px`;
     syncResizerAria();
+    syncTabsOverflow();
   });
 
   window.fetch = async (...args) => {
