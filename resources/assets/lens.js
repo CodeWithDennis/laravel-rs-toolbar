@@ -43,6 +43,48 @@
   scriptEl?.removeAttribute("data-style-nonce");
   const textEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
 
+  // ── Constants & Storage Keys ──
+
+  const STORAGE = {
+    open: "laravel_rust_lens_open",
+    minimized: "laravel_rust_lens_minimized",
+    tab: "laravel_rust_lens_tab",
+    height: "laravel_rust_lens_height",
+    sqlPretty: "laravel_rust_lens_sql_pretty",
+  };
+
+  const DEFAULT_PANEL_HEIGHT = 280;
+  const MIN_PANEL_HEIGHT = 160;
+  const DEFAULT_MAX_PANEL_HEIGHT = 600;
+  const MIN_VIEWPORT_MAX_HEIGHT = 120;
+  const MAX_PANEL_HEIGHT_RATIO = 0.65;
+  const RESIZER_KEY_STEP_PX = 24;
+  const COPY_FEEDBACK_MS = 1200;
+  const HIGHLIGHT_FLASH_MS = 1600;
+  const OBJECT_URL_REVOKE_MS = 1000;
+
+  const MAX_RENDERED_QUERIES = 500;
+  const MAX_RENDERED_MESSAGES = 500;
+  const MAX_RENDERED_TIMELINE_EVENTS = 500;
+  const MAX_RENDERED_ROUTES = 300;
+  const MAX_RENDERED_CACHE = 300;
+  const MAX_RENDERED_HTTP = 300;
+  const MAX_HIGHLIGHT_SQL_LEN = 20_000;
+  const MAX_CLIENT_SUMMARIES = 200;
+  const SLOW_QUERY_MS = 50;
+  const N_PLUS_ONE_THRESHOLD = 3;
+  // Sparkline bars per group; longer groups are bucketed so the bars still cover every run.
+  const SPARK_BARS = 12;
+  const TIMELINE_COALESCE_THRESHOLD = 120;
+  const MAX_TIMELINE_MSG_TICKS = 120;
+  const MAX_TIMELINE_EXC_TICKS = 60;
+  const MAX_TIMELINE_DEPTH = 4;
+  const DOMINANT_QUERY_SHARE = 0.35;
+  const AI_REPORT_MAX_SLOWEST_QUERIES = 5;
+  const AI_REPORT_MAX_HTTP_CALLS = 10;
+  const AI_REPORT_MAX_MESSAGES = 15;
+  const OPTIONAL_TABS = new Set(["exceptions", "cache", "http_client", "mail", "context"]);
+
   const storage = {
     get(key) {
       try {
@@ -58,31 +100,11 @@
     },
   };
 
-  const STORAGE = {
-    open: "laravel_rust_lens_open",
-    minimized: "laravel_rust_lens_minimized",
-    tab: "laravel_rust_lens_tab",
-    height: "laravel_rust_lens_height",
-    sqlPretty: "laravel_rust_lens_sql_pretty",
-  };
-
-  const MAX_RENDERED_QUERIES = 500;
-  const MAX_RENDERED_MESSAGES = 500;
-  const MAX_RENDERED_TIMELINE_EVENTS = 500;
-  const MAX_RENDERED_ROUTES = 300;
-  const MAX_RENDERED_CACHE = 300;
-  const MAX_RENDERED_HTTP = 300;
-  const MAX_HIGHLIGHT_SQL_LEN = 20_000;
-  const MAX_CLIENT_SUMMARIES = 200;
-  const SLOW_QUERY_MS = 50;
-  const N_PLUS_ONE_THRESHOLD = 3;
-  const OPTIONAL_TABS = new Set(["exceptions", "cache", "http_client", "mail", "context"]);
-
   const state = {
     open: storage.get(STORAGE.open) === "true",
     minimized: storage.get(STORAGE.minimized) === "true",
     tab: storage.get(STORAGE.tab) || "queries",
-    height: clampHeight(Number(storage.get(STORAGE.height)) || 280),
+    height: clampHeight(Number(storage.get(STORAGE.height)) || DEFAULT_PANEL_HEIGHT),
     sqlPretty: storage.get(STORAGE.sqlPretty) === "true",
     meta: null,
     summaries: [],
@@ -122,15 +144,14 @@
   const xhrUrls = new WeakMap();
   const copyTimers = new WeakMap();
 
-  const host = document.createElement("div");
-  host.id = "laravel-rust-lens";
-  window.__LARAVEL_RUST_LENS_HOST__ = host;
-  document.documentElement.appendChild(host);
-  const shadow = host.attachShadow({ mode: "open" });
+  // ── Formatting & Value Utilities ──
 
   function heightBounds() {
-    const max = Math.max(120, Math.floor(window.innerHeight * 0.65));
-    const min = Math.min(160, max);
+    const max = Math.max(
+      MIN_VIEWPORT_MAX_HEIGHT,
+      Math.floor(window.innerHeight * MAX_PANEL_HEIGHT_RATIO),
+    );
+    const min = Math.min(MIN_PANEL_HEIGHT, max);
     return { min, max };
   }
 
@@ -189,28 +210,12 @@
     return "";
   }
 
-  function kvRowsHtml(entries, monoKey = false) {
-    if (!entries.length) return '<tr><td colspan="2">—</td></tr>';
-    return entries
-      .map(
-        ([k, v]) =>
-          `<tr><th class="${monoKey ? "mono" : ""}">${esc(k)}</th><td class="mono">${v}</td></tr>`,
-      )
-      .join("");
-  }
-
-  function kvRows(entries, monoKey = false) {
-    return kvRowsHtml(
-      entries.map(([k, v]) => [k, esc(v)]),
-      monoKey,
-    );
-  }
-
-  function headerRows(map) {
-    return Object.entries(map || {}).map(([k, raw]) => {
-      const values = Array.isArray(raw) ? raw : [raw];
-      return [k, values.map((v) => `<div>${esc(v)}</div>`).join("")];
-    });
+  function cacheOpTone(op) {
+    const lower = String(op || "").toLowerCase();
+    if (lower === "hit") return "ok";
+    if (lower === "miss") return "warn";
+    if (lower === "write") return "info";
+    return "muted";
   }
 
   function selectedSummary() {
@@ -268,6 +273,42 @@
     if (typeof val === "object") return Object.keys(val).length === 0;
     return false;
   }
+
+  function objectEntries(obj) {
+    return obj && typeof obj === "object" && !Array.isArray(obj) ? Object.entries(obj) : [];
+  }
+
+  function queryParamEntries(raw) {
+    if (Array.isArray(raw)) {
+      return raw
+        .filter((item) => Array.isArray(item) && item.length >= 2)
+        .map(([k, v]) => [String(k ?? ""), v]);
+    }
+    return objectEntries(raw);
+  }
+
+  function clampPct(value) {
+    if (!Number.isFinite(value)) return 0;
+    return Math.max(0, Math.min(100, value));
+  }
+
+  function shortLocation(loc) {
+    if (!loc) return "";
+    const normalized = String(loc).replace(/\\/g, "/");
+    const idx = normalized.lastIndexOf("/");
+    return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+  }
+
+  function truncateStr(value, max) {
+    const text = String(value ?? "");
+    return text.length > max ? `${text.slice(0, Math.max(1, max - 1))}…` : text;
+  }
+
+  function estimateUtf8Bytes(str) {
+    return textEncoder ? textEncoder.encode(str).length : str.length;
+  }
+
+  // ── IDE Source Links ──
 
   const SAFE_EDITOR_SCHEMES = [
     "cursor://",
@@ -423,6 +464,10 @@
     if (!href) return esc(text);
     return `<a class="loc-link mono" href="${esc(href)}" title="Open in editor">${esc(text)}</a>`;
   }
+
+  // ── Dialect-Aware SQL Engine ──
+
+  // Tokenizer
 
   const SQL_KEYWORDS = new Set([
     "SELECT",
@@ -743,6 +788,8 @@
     return { type: "other", end: i + 1 };
   }
 
+  // Highlighter
+
   function highlightSql(rawSql, driver) {
     const sql = String(rawSql ?? "");
     if (sql.length > MAX_HIGHLIGHT_SQL_LEN) return esc(sql);
@@ -784,6 +831,8 @@
     flushPlain(len);
     return out;
   }
+
+  // Formatter
 
   const SQL_PRETTY_CLAUSE_SPECS = [
     "NATURAL LEFT OUTER JOIN",
@@ -931,6 +980,8 @@
 
     return out.trim();
   }
+
+  // Interpolator
 
   const SQL_NUMBER_RE = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 
@@ -1144,6 +1195,8 @@
     return out;
   }
 
+  // EXPLAIN Guard
+
   const EXPLAIN_FORBIDDEN_KEYWORDS = new Set([
     "INSERT",
     "UPDATE",
@@ -1280,6 +1333,73 @@
     return isWord(p, "SELECT");
   }
 
+  // ── Shared Render Helpers ──
+
+  function kvRowsHtml(entries, monoKey = false) {
+    if (!entries.length) return '<tr><td colspan="2">—</td></tr>';
+    return entries
+      .map(
+        ([k, v]) =>
+          `<tr><th class="${monoKey ? "mono" : ""}">${esc(k)}</th><td class="mono">${v}</td></tr>`,
+      )
+      .join("");
+  }
+
+  function kvRows(entries, monoKey = false) {
+    return kvRowsHtml(
+      entries.map(([k, v]) => [k, esc(v)]),
+      monoKey,
+    );
+  }
+
+  function headerRows(map) {
+    return Object.entries(map || {}).map(([k, raw]) => {
+      const values = Array.isArray(raw) ? raw : [raw];
+      return [k, values.map((v) => `<div>${esc(v)}</div>`).join("")];
+    });
+  }
+
+  function renderKvTable(rowsHtml, extraClass = "") {
+    const cls = extraClass ? `kv-table ${extraClass}` : "kv-table";
+    return `<table class="${cls}"><tbody>${rowsHtml}</tbody></table>`;
+  }
+
+  function renderValueKvTable(entries, extraClass = "") {
+    return renderKvTable(
+      kvRowsHtml(
+        entries.map(([k, v]) => [k, renderValueCell(v)]),
+        true,
+      ),
+      extraClass,
+    );
+  }
+
+  function renderSection(title, bodyHtml, extraClass = "") {
+    const cls = extraClass ? `req-section ${extraClass}` : "req-section";
+    return `<div class="${cls}"><div class="section-title">${esc(title)}</div>${bodyHtml}</div>`;
+  }
+
+  function renderDetailsBox(summaryHtml, bodyHtml, { open = false, extraClass = "" } = {}) {
+    const cls = extraClass ? `lens-details ${extraClass}` : "lens-details";
+    return `<details class="${cls}"${open ? " open" : ""}>
+      <summary>${summaryHtml}</summary>
+      <div class="details-body" tabindex="0">${bodyHtml}</div>
+    </details>`;
+  }
+
+  function renderTruncatedBadge(count, ariaHiddenSep = false) {
+    if (!(count > 0)) return "";
+    const sep = ariaHiddenSep
+      ? '<span class="sep" aria-hidden="true">·</span>'
+      : '<span class="sep">·</span>';
+    return `${sep}<span class="badge warn">${esc(count)} truncated</span>`;
+  }
+
+  function renderTruncationBanner(shown, total, noun, cls = "empty") {
+    if (!(total > shown)) return "";
+    return `<div class="${cls}">Showing first ${esc(shown)} of ${esc(total)} ${esc(noun)}.</div>`;
+  }
+
   function renderJsonBlock(value) {
     if (typeof value === "string") {
       return `<pre class="json-pre mono">${esc(value)}</pre>`;
@@ -1303,13 +1423,28 @@
 
   function renderObjectOrJson(val) {
     if (val && typeof val === "object" && !Array.isArray(val)) {
-      return `<table class="kv-table"><tbody>${kvRowsHtml(
-        Object.entries(val).map(([k, v]) => [k, renderValueCell(v)]),
-        true,
-      )}</tbody></table>`;
+      return renderValueKvTable(Object.entries(val));
     }
     return renderJsonBlock(val);
   }
+
+  function renderBindingsHtml(bindings, extraClass = "") {
+    if (!Array.isArray(bindings) || !bindings.length) return "";
+    const cls = extraClass ? `bindings ${extraClass}` : "bindings";
+    return `<div class="${cls}">${bindings
+      .map((b, i) => {
+        const display =
+          b?.value !== null && b?.value !== undefined
+            ? esc(b.value)
+            : `&lt;${esc(b?.type_name || "opaque")}&gt;`;
+        return `<span class="binding">#${i + 1}: ${display}</span>`;
+      })
+      .join("")}</div>`;
+  }
+
+  // ── Collector Renderers ──
+
+  // Queries
 
   function queryKey(q) {
     const bindings = Array.isArray(q.bindings) ? q.bindings : [];
@@ -1318,9 +1453,6 @@
     }
     return JSON.stringify([String(q.sql ?? ""), bindings.map((b) => String(b.value))]);
   }
-
-  // Sparkline bars per group; longer groups are bucketed so the bars still cover every run.
-  const SPARK_BARS = 12;
 
   // Groups statements by SQL and returns the groups that look like N+1. Repeats with the same
   // SQL *and* bindings every time are exact duplicates instead, and are handled separately.
@@ -1345,20 +1477,6 @@
       if (group.count < N_PLUS_ONE_THRESHOLD || identical) groups.delete(sql);
     }
     return groups;
-  }
-
-  function renderBindingsHtml(bindings, extraClass = "") {
-    if (!Array.isArray(bindings) || !bindings.length) return "";
-    const cls = extraClass ? `bindings ${extraClass}` : "bindings";
-    return `<div class="${cls}">${bindings
-      .map((b, i) => {
-        const display =
-          b?.value !== null && b?.value !== undefined
-            ? esc(b.value)
-            : `&lt;${esc(b?.type_name || "opaque")}&gt;`;
-        return `<span class="binding">#${i + 1}: ${display}</span>`;
-      })
-      .join("")}</div>`;
   }
 
   function isWarnExplainRow(row, columns, dialect) {
@@ -1577,7 +1695,6 @@
       if (pos >= limit) limit = pos + 1;
     }
     const visible = units.slice(0, limit);
-    const hiddenCount = units.length - visible.length;
     const explainAllowed = state.meta?.explain_enabled !== false;
 
     const formatDisplaySql = (rawSql, driver) =>
@@ -1701,11 +1818,7 @@
       .map((unit) => (Array.isArray(unit) ? renderGroup(unit) : renderRow(unit)))
       .join("");
 
-    const footer =
-      hiddenCount > 0
-        ? `<div class="empty">Showing first ${visible.length} of ${units.length} results.</div>`
-        : "";
-    return rows + footer;
+    return rows + renderTruncationBanner(visible.length, units.length, "results");
   }
 
   function renderQueries(data, detail) {
@@ -1758,11 +1871,7 @@
               ? `<span class="sep">·</span><span class="badge">${esc(similarCount)} similar</span>`
               : ""
           }
-          ${
-            truncCount > 0
-              ? `<span class="sep">·</span><span class="badge warn">${esc(truncCount)} truncated</span>`
-              : ""
-          }
+          ${renderTruncatedBadge(truncCount)}
         </div>
         <div class="q-summary-right">
           <button type="button" class="icon-btn ${state.sqlPretty ? "active" : ""}" data-action="toggle-sql-pretty" aria-pressed="${state.sqlPretty}" title="Toggle SQL pretty-print formatting">Pretty</button>
@@ -1771,6 +1880,8 @@
       </div>
       <div class="q-list" id="q-list">${renderQueryRows(data, detail)}</div>`;
   }
+
+  // Route
 
   function renderAllRoutesRows(currentRoute) {
     const entry = state.allRoutes;
@@ -1807,7 +1918,6 @@
       return '<div class="empty">No routes match the current filter.</div>';
     }
     const visible = filtered.slice(0, MAX_RENDERED_ROUTES);
-    const hiddenCount = filtered.length - visible.length;
     const currentMethod = currentRoute?.method ? String(currentRoute.method).toUpperCase() : "";
     const rowsHtml = visible
       .map((r) => {
@@ -1838,10 +1948,7 @@
       })
       .join("");
 
-    const footer =
-      hiddenCount > 0
-        ? `<div class="empty">Showing first ${visible.length} of ${filtered.length} routes.</div>`
-        : "";
+    const footer = renderTruncationBanner(visible.length, filtered.length, "routes");
 
     return `<div class="table-wrap"><table class="data-table">
       <thead><tr><th>Methods</th><th>URI</th><th>Domain</th><th>Handler</th><th>Middleware</th></tr></thead>
@@ -1901,18 +2008,11 @@
       <div class="route-actions">
         <button type="button" class="icon-btn ${state.showAllRoutes ? "active" : ""}" data-action="toggle-all-routes" aria-pressed="${state.showAllRoutes}">${state.showAllRoutes ? "Hide All Routes" : "Browse All Routes"}</button>
       </div>
-      <table class="kv-table"><tbody>${kvRowsHtml(rows)}</tbody></table>
+      ${renderKvTable(kvRowsHtml(rows))}
       ${allRoutesSection}`;
   }
 
-  function queryParamEntries(raw) {
-    if (Array.isArray(raw)) {
-      return raw
-        .filter((item) => Array.isArray(item) && item.length >= 2)
-        .map(([k, v]) => [String(k ?? ""), v]);
-    }
-    return objectEntries(raw);
-  }
+  // Request
 
   function renderRequest(data) {
     const redirectInHistory = Boolean(
@@ -1949,21 +2049,12 @@
 
     const queryEntries = queryParamEntries(data?.query_params);
     const queryParamsHtml = queryEntries.length
-      ? `<div class="req-section">
-          <div class="section-title">Query Parameters</div>
-          <table class="kv-table"><tbody>${kvRowsHtml(
-            queryEntries.map(([k, v]) => [k, renderValueCell(v)]),
-            true,
-          )}</tbody></table>
-        </div>`
+      ? renderSection("Query Parameters", renderValueKvTable(queryEntries))
       : "";
 
     const hasInput = !isEmptyValue(data?.input);
     const inputHtml = hasInput
-      ? `<div class="req-section">
-          <div class="section-title">Request Input</div>
-          ${renderObjectOrJson(data.input)}
-        </div>`
+      ? renderSection("Request Input", renderObjectOrJson(data.input))
       : "";
 
     const hasPreview =
@@ -1971,12 +2062,7 @@
       data?.response_preview !== undefined &&
       data?.response_preview !== "";
     const previewHtml = hasPreview
-      ? `<div class="req-section">
-          <details class="lens-details" open>
-            <summary>Response Preview</summary>
-            <div class="details-body" tabindex="0">${renderJsonBlock(data.response_preview)}</div>
-          </details>
-        </div>`
+      ? `<div class="req-section">${renderDetailsBox("Response Preview", renderJsonBlock(data.response_preview), { open: true })}</div>`
       : "";
 
     return `
@@ -1989,18 +2075,16 @@
       <div class="split">
         <div>
           <div class="section-title">Request Headers</div>
-          <table class="kv-table"><tbody>${kvRowsHtml(headerRows(data?.request_headers), true)}</tbody></table>
+          ${renderKvTable(kvRowsHtml(headerRows(data?.request_headers), true))}
         </div>
         <div>
           <div class="section-title">Response Headers</div>
-          <table class="kv-table"><tbody>${kvRowsHtml(headerRows(data?.response_headers), true)}</tbody></table>
+          ${renderKvTable(kvRowsHtml(headerRows(data?.response_headers), true))}
         </div>
       </div>`;
   }
 
-  function objectEntries(obj) {
-    return obj && typeof obj === "object" && !Array.isArray(obj) ? Object.entries(obj) : [];
-  }
+  // Messages
 
   function matchesMessageFilter(m, needle) {
     if (!needle) return true;
@@ -2046,7 +2130,6 @@
     }
 
     const visible = filtered.slice(0, MAX_RENDERED_MESSAGES);
-    const hiddenCount = filtered.length - visible.length;
 
     const rows = visible
       .map((m) => {
@@ -2091,11 +2174,7 @@
       })
       .join("");
 
-    const footer =
-      hiddenCount > 0
-        ? `<div class="empty">Showing first ${MAX_RENDERED_MESSAGES} of ${filtered.length} matching messages.</div>`
-        : "";
-    return rows + footer;
+    return rows + renderTruncationBanner(visible.length, filtered.length, "matching messages");
   }
 
   function renderMessages(data) {
@@ -2120,21 +2199,14 @@
               ? `<span class="sep">·</span><span class="badge warn">${esc(warnCount)} ${warnCount === 1 ? "warning" : "warnings"}</span>`
               : ""
           }
-          ${
-            truncated > 0
-              ? `<span class="sep">·</span><span class="badge warn">${esc(truncated)} truncated</span>`
-              : ""
-          }
+          ${renderTruncatedBadge(truncated)}
         </div>
         <input class="filter-input" data-action="filter-messages" type="search" placeholder="Filter messages, target, or fields…" value="${esc(state.messageFilter)}" aria-label="Filter messages" />
       </div>
       <div class="q-list" id="msg-list">${renderMessageRows(data)}</div>`;
   }
 
-  function clampPct(value) {
-    if (!Number.isFinite(value)) return 0;
-    return Math.max(0, Math.min(100, value));
-  }
+  // Timeline
 
   function timelineOpTone(op) {
     const upper = String(op || "").toUpperCase();
@@ -2143,18 +2215,6 @@
     if (upper === "DELETE") return "delete";
     if (upper === "TX") return "tx";
     return "select";
-  }
-
-  function shortLocation(loc) {
-    if (!loc) return "";
-    const normalized = String(loc).replace(/\\/g, "/");
-    const idx = normalized.lastIndexOf("/");
-    return idx >= 0 ? normalized.slice(idx + 1) : normalized;
-  }
-
-  function truncateStr(value, max) {
-    const text = String(value ?? "");
-    return text.length > max ? `${text.slice(0, Math.max(1, max - 1))}…` : text;
   }
 
   function summarizeSqlFallback(rawSql) {
@@ -2301,14 +2361,6 @@
       location: item?.location ?? "",
       chain: Array.isArray(item?.chain) ? item.chain : [],
     };
-  }
-
-  function cacheOpTone(op) {
-    const lower = String(op || "").toLowerCase();
-    if (lower === "hit") return "ok";
-    if (lower === "miss") return "warn";
-    if (lower === "write") return "info";
-    return "muted";
   }
 
   function timelineShortLabel(ev, resolvedSql) {
@@ -2551,7 +2603,10 @@
       }
       const isAbsoluteSlow = dur >= threshold;
       const isDominant =
-        queryEvents.length >= 2 && rawTotal >= 1 && dur >= 1 && dur >= rawTotal * 0.35;
+        queryEvents.length >= 2 &&
+        rawTotal >= 1 &&
+        dur >= 1 &&
+        dur >= rawTotal * DOMINANT_QUERY_SHARE;
       if (isAbsoluteSlow || isDominant) {
         slowOrders.add(ev.order);
       }
@@ -2599,7 +2654,7 @@
       };
     });
 
-    if (mapped.length <= 120) return mapped;
+    if (mapped.length <= TIMELINE_COALESCE_THRESHOLD) return mapped;
 
     const merged = [mapped[0]];
     for (let i = 1; i < mapped.length; i += 1) {
@@ -2859,7 +2914,6 @@
         : visibleEvents;
 
     const renderedEvents = orderedEvents.slice(0, MAX_RENDERED_TIMELINE_EVENTS);
-    const hiddenEventCount = orderedEvents.length - renderedEvents.length;
 
     const truncTotal =
       (Number(data?.truncated_count) || 0) +
@@ -2903,23 +2957,18 @@
       )
       .join("");
 
-    const reqSpanSegsHtml = coalesceOverviewSegments(spanEvents, axisTotal, () => "span", "spans")
-      .map(
-        (seg) =>
-          `<span class="tl-seg span" data-left="${seg.left.toFixed(2)}" data-width="${Math.max(0.6, seg.right - seg.left).toFixed(2)}" title="${esc(seg.title)}"></span>`,
-      )
-      .join("");
+    const renderOverviewSegs = (items, toneFn, noun) =>
+      coalesceOverviewSegments(items, axisTotal, toneFn, noun)
+        .map(
+          (seg) =>
+            `<span class="tl-seg ${seg.tone}" data-left="${seg.left.toFixed(2)}" data-width="${Math.max(0.6, seg.right - seg.left).toFixed(2)}" title="${esc(seg.title)}"></span>`,
+        )
+        .join("");
 
-    const reqViewSegsHtml = coalesceOverviewSegments(viewEvents, axisTotal, () => "span", "views")
-      .map(
-        (seg) =>
-          `<span class="tl-seg ${seg.tone}" data-left="${seg.left.toFixed(2)}" data-width="${Math.max(0.6, seg.right - seg.left).toFixed(2)}" title="${esc(seg.title)}"></span>`,
-      )
-      .join("");
-
-    const reqCacheSegsHtml = coalesceOverviewSegments(
+    const reqSpanSegsHtml = renderOverviewSegs(spanEvents, () => "span", "spans");
+    const reqViewSegsHtml = renderOverviewSegs(viewEvents, () => "span", "views");
+    const reqCacheSegsHtml = renderOverviewSegs(
       cacheEvents,
-      axisTotal,
       (c) => {
         const tone = cacheOpTone(c.operation);
         return tone === "ok"
@@ -2931,39 +2980,20 @@
               : "span";
       },
       "cache ops",
-    )
-      .map(
-        (seg) =>
-          `<span class="tl-seg ${seg.tone}" data-left="${seg.left.toFixed(2)}" data-width="${Math.max(0.6, seg.right - seg.left).toFixed(2)}" title="${esc(seg.title)}"></span>`,
-      )
-      .join("");
-
-    const reqHttpSegsHtml = coalesceOverviewSegments(
+    );
+    const reqHttpSegsHtml = renderOverviewSegs(
       httpEvents,
-      axisTotal,
       (h) => (h.error || (typeof h.status === "number" && h.status >= 400) ? "delete" : "tx"),
       "HTTP calls",
-    )
-      .map(
-        (seg) =>
-          `<span class="tl-seg ${seg.tone}" data-left="${seg.left.toFixed(2)}" data-width="${Math.max(0.6, seg.right - seg.left).toFixed(2)}" title="${esc(seg.title)}"></span>`,
-      )
-      .join("");
-
-    const reqQuerySegsHtml = coalesceOverviewSegments(
+    );
+    const reqQuerySegsHtml = renderOverviewSegs(
       queryEvents,
-      axisTotal,
       (q) => timelineOpTone(q.op),
       "queries",
-    )
-      .map(
-        (seg) =>
-          `<span class="tl-seg ${seg.tone}" data-left="${seg.left.toFixed(2)}" data-width="${Math.max(0.6, seg.right - seg.left).toFixed(2)}" title="${esc(seg.title)}"></span>`,
-      )
-      .join("");
+    );
 
     const reqMsgTicksHtml = msgEvents
-      .slice(0, 120)
+      .slice(0, MAX_TIMELINE_MSG_TICKS)
       .map((m) => {
         const left = clampPct(((Number(m.start_ms) || 0) / axisTotal) * 100);
         const tone = messageTone(m.level || "info") || "muted";
@@ -2972,7 +3002,7 @@
       .join("");
 
     const reqExcTicksHtml = exceptionEvents
-      .slice(0, 60)
+      .slice(0, MAX_TIMELINE_EXC_TICKS)
       .map((ex) => {
         const left = clampPct(((Number(ex.start_ms) || 0) / axisTotal) * 100);
         return `<span class="tl-seg-tick err" data-left="${left.toFixed(2)}" title="${esc(ex.error_type || "Exception")}: ${esc(truncateStr(ex.label, 120))} (+${formatMs(Number(ex.start_ms) || 0)})"></span>`;
@@ -3043,7 +3073,7 @@
         const expanded = state.timelineExpandedKey === key;
         const depth =
           state.timelineSort === "order"
-            ? Math.max(0, Math.min(4, Math.floor(Number(ev.depth) || 0)))
+            ? Math.max(0, Math.min(MAX_TIMELINE_DEPTH, Math.floor(Number(ev.depth) || 0)))
             : 0;
 
         let kindTag = "";
@@ -3163,10 +3193,12 @@
       })
       .join("");
 
-    const capFooter =
-      hiddenEventCount > 0
-        ? `<div class="tl-hint">Showing first ${renderedEvents.length} of ${orderedEvents.length} timeline events.</div>`
-        : "";
+    const capFooter = renderTruncationBanner(
+      renderedEvents.length,
+      orderedEvents.length,
+      "timeline events",
+      "tl-hint",
+    );
 
     const emptyNotice = !allEvents.length
       ? '<div class="tl-hint">No SQL queries, messages, or spans recorded for this request. Wrap code with <code>laravel_rust_lens::measure("label", async { ... })</code> to trace custom spans.</div>'
@@ -3193,11 +3225,7 @@
               : ""
           }
           ${bottleneckBadge}
-          ${
-            truncTotal > 0
-              ? `<span class="sep" aria-hidden="true">·</span><span class="badge warn">${esc(truncTotal)} truncated</span>`
-              : ""
-          }
+          ${renderTruncatedBadge(truncTotal, true)}
         </div>
         ${
           allEvents.length > 0
@@ -3216,6 +3244,8 @@
         ${emptyNotice}
       </div>`;
   }
+
+  // Exceptions
 
   function renderExceptions(data) {
     const items = Array.isArray(data?.items) ? data.items : [];
@@ -3251,15 +3281,13 @@
       <div class="q-summary">
         <div class="q-summary-left">
           <span><strong>${esc(items.length)}</strong> ${items.length === 1 ? "exception" : "exceptions"}</span>
-          ${trunc > 0 ? `<span class="sep">·</span><span class="badge warn">${esc(trunc)} truncated</span>` : ""}
+          ${renderTruncatedBadge(trunc)}
         </div>
       </div>
       <div class="q-list">${cardsHtml}</div>`;
   }
 
-  function estimateUtf8Bytes(str) {
-    return textEncoder ? textEncoder.encode(str).length : str.length;
-  }
+  // Views
 
   function renderViews(data) {
     const inertia = data?.inertia && typeof data.inertia === "object" ? data.inertia : null;
@@ -3311,34 +3339,26 @@
           <div class="q-list">
             ${
               errors
-                ? `<details class="lens-details details-err" open>
-                    <summary>Errors <span class="badge err">${esc(errorsCount)}</span></summary>
-                    <div class="details-body" tabindex="0">${renderJsonBlock(errors)}</div>
-                  </details>`
+                ? renderDetailsBox(
+                    `Errors <span class="badge err">${esc(errorsCount)}</span>`,
+                    renderJsonBlock(errors),
+                    { open: true, extraClass: "details-err" },
+                  )
                 : ""
             }
-            ${
-              flash
-                ? `<details class="lens-details" open>
-                    <summary>Flash</summary>
-                    <div class="details-body" tabindex="0">${renderJsonBlock(flash)}</div>
-                  </details>`
-                : ""
-            }
+            ${flash ? renderDetailsBox("Flash", renderJsonBlock(flash), { open: true }) : ""}
             ${
               props
-                ? `<details class="lens-details" open>
-                    <summary>Props <span class="badge mono">${esc(propsCount)}</span></summary>
-                    <div class="details-body" tabindex="0">${renderJsonBlock(props)}</div>
-                  </details>`
+                ? renderDetailsBox(
+                    `Props <span class="badge mono">${esc(propsCount)}</span>`,
+                    renderJsonBlock(props),
+                    { open: true },
+                  )
                 : ""
             }
             ${
               deferredProps
-                ? `<details class="lens-details">
-                    <summary>Deferred Props</summary>
-                    <div class="details-body" tabindex="0">${renderJsonBlock(deferredProps)}</div>
-                  </details>`
+                ? renderDetailsBox("Deferred Props", renderJsonBlock(deferredProps))
                 : ""
             }
           </div>
@@ -3361,7 +3381,7 @@
           <div class="q-summary">
             <div class="q-summary-left">
               <span class="section-title">Templates (${esc(templates.length)})</span>
-              ${trunc > 0 ? `<span class="sep">·</span><span class="badge warn">${esc(trunc)} truncated</span>` : ""}
+              ${renderTruncatedBadge(trunc)}
             </div>
           </div>
           <div class="table-wrap"><table class="data-table">
@@ -3373,6 +3393,8 @@
 
     return html;
   }
+
+  // Cache
 
   function renderCacheRows(data) {
     const events = Array.isArray(data?.events) ? data.events : [];
@@ -3395,7 +3417,6 @@
       return '<div class="empty">No cache operations match the current filter.</div>';
     }
     const visible = filtered.slice(0, MAX_RENDERED_CACHE);
-    const hiddenCount = filtered.length - visible.length;
     const rows = visible
       .map((ev) => {
         const op = String(ev?.operation || "hit").toUpperCase();
@@ -3417,11 +3438,7 @@
           </div>`;
       })
       .join("");
-    const footer =
-      hiddenCount > 0
-        ? `<div class="empty">Showing first ${visible.length} of ${filtered.length} cache operations.</div>`
-        : "";
-    return rows + footer;
+    return rows + renderTruncationBanner(visible.length, filtered.length, "cache operations");
   }
 
   function renderCache(data) {
@@ -3451,12 +3468,14 @@
           ${flushes > 0 ? `<span class="sep">·</span><span><strong>${esc(flushes)}</strong> flushes</span>` : ""}
           <span class="sep">·</span>
           <span>Total: <strong class="mono">${formatMs(Number(data?.total_ms) || 0)}</strong></span>
-          ${trunc > 0 ? `<span class="sep">·</span><span class="badge warn">${esc(trunc)} truncated</span>` : ""}
+          ${renderTruncatedBadge(trunc)}
         </div>
         <input class="filter-input" data-action="filter-cache" type="search" placeholder="Filter cache key, store, op…" value="${esc(state.cacheFilter)}" aria-label="Filter cache operations" />
       </div>
       <div class="q-list" id="cache-list">${renderCacheRows(data)}</div>`;
   }
+
+  // HTTP Client
 
   function renderHttpClient(data) {
     const calls = Array.isArray(data?.requests) ? data.requests : [];
@@ -3466,7 +3485,6 @@
     const failed = Number(data?.failed_count) || 0;
     const trunc = Number(data?.truncated_count) || 0;
     const visible = calls.slice(0, MAX_RENDERED_HTTP);
-    const hiddenCount = calls.length - visible.length;
     const rowsHtml = visible
       .map((call) => {
         const hasStatus = typeof call?.status === "number";
@@ -3490,10 +3508,7 @@
           </div>`;
       })
       .join("");
-    const footer =
-      hiddenCount > 0
-        ? `<div class="empty">Showing first ${visible.length} of ${calls.length} outbound HTTP requests.</div>`
-        : "";
+    const footer = renderTruncationBanner(visible.length, calls.length, "outbound HTTP requests");
 
     return `
       <div class="q-summary">
@@ -3502,11 +3517,13 @@
           ${failed > 0 ? `<span class="sep">·</span><span class="badge err">${esc(failed)} failed</span>` : ""}
           <span class="sep">·</span>
           <span>Total: <strong class="mono">${formatMs(Number(data?.total_ms) || 0)}</strong></span>
-          ${trunc > 0 ? `<span class="sep">·</span><span class="badge warn">${esc(trunc)} truncated</span>` : ""}
+          ${renderTruncatedBadge(trunc)}
         </div>
       </div>
       <div class="q-list">${rowsHtml}${footer}</div>`;
   }
+
+  // Session
 
   function renderSession(data) {
     const attrs = objectEntries(data?.attributes);
@@ -3530,14 +3547,10 @@
       ${renderSessionCard("Validation Errors", data?.errors, "session-err")}
       ${renderSessionCard("Flash Data", data?.flash, "session-info")}
       ${renderSessionCard("Old Input", data?.old_input)}
-      <div class="req-section">
-        <div class="section-title">Attributes</div>
-        <table class="kv-table"><tbody>${kvRowsHtml(
-          attrs.map(([k, v]) => [k, renderValueCell(v)]),
-          true,
-        )}</tbody></table>
-      </div>`;
+      ${renderSection("Attributes", renderValueKvTable(attrs))}`;
   }
+
+  // Auth
 
   function renderAuth(data) {
     const authed = Boolean(data?.authenticated);
@@ -3556,6 +3569,8 @@
 
     return `${headerHtml}${renderObjectOrJson(user)}`;
   }
+
+  // Mail
 
   function renderMail(data) {
     const items = Array.isArray(data?.items) ? data.items : [];
@@ -3587,21 +3602,20 @@
                 ${typeof item?.offset_ms === "number" ? `<span class="badge mono">+${formatMs(item.offset_ms)}</span>` : ""}
               </div>
             </div>
-            ${addrRows.length ? `<table class="kv-table mail-kv"><tbody>${kvRows(addrRows)}</tbody></table>` : ""}
+            ${addrRows.length ? renderKvTable(kvRows(addrRows), "mail-kv") : ""}
             ${
               item?.text_preview
-                ? `<details class="lens-details" open>
-                    <summary>Text Preview</summary>
-                    <div class="details-body" tabindex="0"><pre class="json-pre mono">${esc(item.text_preview)}</pre></div>
-                  </details>`
+                ? renderDetailsBox("Text Preview", renderJsonBlock(String(item.text_preview)), {
+                    open: true,
+                  })
                 : ""
             }
             ${
               item?.html_preview
-                ? `<details class="lens-details">
-                    <summary>HTML Source Preview</summary>
-                    <div class="details-body" tabindex="0"><pre class="json-pre mono">${esc(item.html_preview)}</pre></div>
-                  </details>`
+                ? renderDetailsBox(
+                    "HTML Source Preview",
+                    renderJsonBlock(String(item.html_preview)),
+                  )
                 : ""
             }
           </div>`;
@@ -3614,22 +3628,23 @@
           <span><strong>${esc(mailCount)}</strong> ${mailCount === 1 ? "email" : "emails"}</span>
           <span class="sep">·</span>
           <span><strong>${esc(smsCount)}</strong> SMS</span>
-          ${trunc > 0 ? `<span class="sep">·</span><span class="badge warn">${esc(trunc)} truncated</span>` : ""}
+          ${renderTruncatedBadge(trunc)}
         </div>
       </div>
       <div class="q-list">${cardsHtml}</div>`;
   }
+
+  // Context
 
   function renderContext(data) {
     const entries = objectEntries(data?.values);
     if (!entries.length) {
       return '<div class="empty">No Laravel Context values set during this request.</div>';
     }
-    return `<table class="kv-table"><tbody>${kvRowsHtml(
-      entries.map(([k, v]) => [k, renderValueCell(v)]),
-      true,
-    )}</tbody></table>`;
+    return renderValueKvTable(entries);
   }
+
+  // Generic
 
   function renderGeneric(data) {
     return renderObjectOrJson(data);
@@ -3650,6 +3665,8 @@
     ["mail", renderMail],
     ["context", renderContext],
   ]);
+
+  // ── Styles & Shadow DOM Shell ──
 
   function themeCss(dark) {
     return dark
@@ -3989,6 +4006,12 @@
     @media (max-width: 520px) { .brand-label { display: none; } .history-filter-input { width: 76px; } .select { max-width: 84px; } .tl-inline-val, .tl-tick.q2 { display: none; } }
   `;
 
+  const host = document.createElement("div");
+  host.id = "laravel-rust-lens";
+  window.__LARAVEL_RUST_LENS_HOST__ = host;
+  document.documentElement.appendChild(host);
+  const shadow = host.attachShadow({ mode: "open" });
+
   const supportsAdopted =
     typeof CSSStyleSheet !== "undefined" &&
     "replaceSync" in CSSStyleSheet.prototype &&
@@ -4016,7 +4039,7 @@
   wrapper.innerHTML = `
     <button type="button" class="mini-btn" id="restore-btn" title="Restore Lens (Alt+Shift+L)" aria-label="Restore Lens" hidden></button>
     <div class="shell" id="shell" role="region" aria-label="Laravel Rust Lens" hidden>
-      <div class="resizer" id="resizer" role="separator" aria-orientation="horizontal" aria-label="Resize Lens panel" aria-valuemin="160" aria-valuemax="600" aria-valuenow="280" tabindex="0" hidden></div>
+      <div class="resizer" id="resizer" role="separator" aria-orientation="horizontal" aria-label="Resize Lens panel" aria-valuemin="${MIN_PANEL_HEIGHT}" aria-valuemax="${DEFAULT_MAX_PANEL_HEIGHT}" aria-valuenow="${DEFAULT_PANEL_HEIGHT}" tabindex="0" hidden></div>
       <div class="bar">
         <div class="bar-left">
           <button type="button" class="brand" id="brand-btn" data-action="toggle-open" title="Toggle Lens (Alt+Shift+L)" aria-label="Toggle Laravel Rust Lens" aria-expanded="false"><span class="dot"></span><span class="brand-label">Lens</span></button>
@@ -4058,6 +4081,8 @@
     toggleBtn: shadow.getElementById("toggle-btn"),
     panel: shadow.getElementById("panel"),
   };
+
+  // ── History Filter, Export (Copy AI / JSON) & Transport ──
 
   function matchesHistoryFilter(r, rawFilter) {
     const tokens = String(rawFilter || "")
@@ -4102,7 +4127,7 @@
       btn,
       setTimeout(() => {
         btn.textContent = restoreLabel;
-      }, 1200),
+      }, COPY_FEEDBACK_MS),
     );
   }
 
@@ -4216,7 +4241,9 @@
           );
         }
       }
-      const slowest = [...statements].sort((a, b) => elapsed(b) - elapsed(a)).slice(0, 5);
+      const slowest = [...statements]
+        .sort((a, b) => elapsed(b) - elapsed(a))
+        .slice(0, AI_REPORT_MAX_SLOWEST_QUERIES);
       lines.push("- **Slowest Statements:**");
       for (const q of slowest) {
         const loc = q.location ? ` (${mdInlineText(q.location)})` : "";
@@ -4244,7 +4271,7 @@
         "",
         `## Outbound HTTP (${httpCalls.length} calls, ${http.failed_count || 0} failed, ${formatMs(Number(http.total_ms) || 0)})`,
       );
-      for (const call of httpCalls.slice(0, 10)) {
+      for (const call of httpCalls.slice(0, AI_REPORT_MAX_HTTP_CALLS)) {
         const statusStr = call.status != null ? String(call.status) : "ERR";
         const errStr = call.error ? ` — ${mdInlineText(call.error)}` : "";
         lines.push(
@@ -4261,7 +4288,7 @@
     const importantMsgs = msgItems.filter((m) => m?.level === "error" || m?.level === "warn");
     if (importantMsgs.length) {
       lines.push("", `## Warnings & Errors (${importantMsgs.length})`);
-      for (const m of importantMsgs.slice(0, 15)) {
+      for (const m of importantMsgs.slice(0, AI_REPORT_MAX_MESSAGES)) {
         const loc = m.location ? ` (${mdInlineText(m.location)})` : "";
         const target = m.target ? ` [${mdInlineText(m.target)}]` : "";
         lines.push(
@@ -4405,6 +4432,141 @@
     }
   }
 
+  async function copyText(text) {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    if (!ok) throw new Error("Copy command rejected");
+  }
+
+  let inFlight = false;
+  let queuedId;
+  let hasQueued = false;
+
+  function loadDetail(id) {
+    const existing = state.inFlightDetails.get(id);
+    if (existing) return existing;
+    const seq = state.clearSeq;
+    const promise = (async () => {
+      try {
+        const res = await origFetch(`${endpoint}/requests/${encodeURIComponent(id)}`, {
+          headers: { Accept: "application/json" },
+        });
+        if (seq !== state.clearSeq) return;
+        if (!res.ok) {
+          state.details.set(id, {
+            __error: `Failed to load request details (HTTP ${res.status}).`,
+          });
+        } else {
+          const profile = await res.json();
+          if (seq !== state.clearSeq) return;
+          state.details.set(profile?.id || id, profile);
+        }
+      } catch {
+        if (seq === state.clearSeq) {
+          state.details.set(id, { __error: "Network error while loading request details." });
+        }
+      } finally {
+        if (state.inFlightDetails.get(id) === promise) {
+          state.inFlightDetails.delete(id);
+        }
+        if (seq === state.clearSeq && state.open && selectedSummary()?.id === id) {
+          const summary = selectedSummary();
+          const activeMeta = resolveTab(summary?.collectors || []);
+          renderPanel(summary, activeMeta, true);
+        }
+      }
+    })();
+    state.inFlightDetails.set(id, promise);
+    return promise;
+  }
+
+  async function refresh(selectId) {
+    if (inFlight) {
+      hasQueued = true;
+      queuedId = selectId ?? queuedId;
+      return;
+    }
+    inFlight = true;
+    const seq = state.clearSeq;
+    try {
+      const latestId = state.summaries[0]?.id;
+      const url = latestId
+        ? `${endpoint}/requests?after=${encodeURIComponent(latestId)}`
+        : `${endpoint}/requests`;
+      const res = await origFetch(url, {
+        headers: { Accept: "application/json" },
+      });
+      if (seq !== state.clearSeq) return;
+      if (!res.ok) {
+        state.listError =
+          res.status === 403
+            ? "Lens endpoint denied (403 — check Host / APP_URL or authorize())."
+            : `Lens endpoint error (HTTP ${res.status}).`;
+        return;
+      }
+      state.listError = null;
+      const data = await res.json();
+      if (seq !== state.clearSeq) return;
+      if (data.meta && typeof data.meta === "object") {
+        state.meta = data.meta;
+      }
+      const incoming = Array.isArray(data.requests) ? data.requests : [];
+      if (latestId && incoming.length) {
+        const seen = new Set(incoming.map((r) => r.id));
+        state.summaries = [...incoming, ...state.summaries.filter((r) => !seen.has(r.id))].slice(
+          0,
+          MAX_CLIENT_SUMMARIES,
+        );
+      } else if (!latestId) {
+        state.summaries = incoming.slice(0, MAX_CLIENT_SUMMARIES);
+      }
+
+      const validIds = new Set(state.summaries.map((r) => r.id));
+      for (const cachedId of state.details.keys()) {
+        if (!validIds.has(cachedId)) state.details.delete(cachedId);
+      }
+      for (const explainKey of state.explains.keys()) {
+        const sep = explainKey.lastIndexOf(":");
+        const reqId = sep === -1 ? explainKey : explainKey.slice(0, sep);
+        if (!validIds.has(reqId)) state.explains.delete(explainKey);
+      }
+      for (const groupKey of state.expandedGroups) {
+        const sep = groupKey.lastIndexOf(":");
+        const reqId = sep === -1 ? groupKey : groupKey.slice(0, sep);
+        if (!validIds.has(reqId)) state.expandedGroups.delete(groupKey);
+      }
+
+      if (selectId && !state.pinned && validIds.has(selectId)) {
+        state.selectedId = selectId;
+      } else if (!state.selectedId || !validIds.has(state.selectedId)) {
+        state.selectedId = state.summaries[0]?.id || null;
+        state.pinned = false;
+      }
+    } catch {
+      // Ignore transient errors during dev restarts
+    } finally {
+      inFlight = false;
+      render();
+      if (hasQueued) {
+        const nextId = queuedId;
+        hasQueued = false;
+        queuedId = undefined;
+        refresh(nextId);
+      }
+    }
+  }
+
+  // ── Rendering, Live Polling, Network Interceptors & Event Delegation ──
+
   function syncTheme() {
     const dark = isDark();
     if (state.dark !== dark) {
@@ -4446,7 +4608,7 @@
     el.panel.querySelectorAll(".tl-name[data-depth]").forEach((node) => {
       const depth = Math.max(
         0,
-        Math.min(4, Math.floor(Number(node.getAttribute("data-depth")) || 0)),
+        Math.min(MAX_TIMELINE_DEPTH, Math.floor(Number(node.getAttribute("data-depth")) || 0)),
       );
       if (depth > 0) {
         node.style.setProperty("--tl-depth", String(depth));
@@ -4706,139 +4868,6 @@
     }
   }
 
-  async function copyText(text) {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return;
-    }
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand("copy");
-    ta.remove();
-    if (!ok) throw new Error("Copy command rejected");
-  }
-
-  let inFlight = false;
-  let queuedId;
-  let hasQueued = false;
-
-  function loadDetail(id) {
-    const existing = state.inFlightDetails.get(id);
-    if (existing) return existing;
-    const seq = state.clearSeq;
-    const promise = (async () => {
-      try {
-        const res = await origFetch(`${endpoint}/requests/${encodeURIComponent(id)}`, {
-          headers: { Accept: "application/json" },
-        });
-        if (seq !== state.clearSeq) return;
-        if (!res.ok) {
-          state.details.set(id, {
-            __error: `Failed to load request details (HTTP ${res.status}).`,
-          });
-        } else {
-          const profile = await res.json();
-          if (seq !== state.clearSeq) return;
-          state.details.set(profile?.id || id, profile);
-        }
-      } catch {
-        if (seq === state.clearSeq) {
-          state.details.set(id, { __error: "Network error while loading request details." });
-        }
-      } finally {
-        if (state.inFlightDetails.get(id) === promise) {
-          state.inFlightDetails.delete(id);
-        }
-        if (seq === state.clearSeq && state.open && selectedSummary()?.id === id) {
-          const summary = selectedSummary();
-          const activeMeta = resolveTab(summary?.collectors || []);
-          renderPanel(summary, activeMeta, true);
-        }
-      }
-    })();
-    state.inFlightDetails.set(id, promise);
-    return promise;
-  }
-
-  async function refresh(selectId) {
-    if (inFlight) {
-      hasQueued = true;
-      queuedId = selectId ?? queuedId;
-      return;
-    }
-    inFlight = true;
-    const seq = state.clearSeq;
-    try {
-      const latestId = state.summaries[0]?.id;
-      const url = latestId
-        ? `${endpoint}/requests?after=${encodeURIComponent(latestId)}`
-        : `${endpoint}/requests`;
-      const res = await origFetch(url, {
-        headers: { Accept: "application/json" },
-      });
-      if (seq !== state.clearSeq) return;
-      if (!res.ok) {
-        state.listError =
-          res.status === 403
-            ? "Lens endpoint denied (403 — check Host / APP_URL or authorize())."
-            : `Lens endpoint error (HTTP ${res.status}).`;
-        return;
-      }
-      state.listError = null;
-      const data = await res.json();
-      if (seq !== state.clearSeq) return;
-      if (data.meta && typeof data.meta === "object") {
-        state.meta = data.meta;
-      }
-      const incoming = Array.isArray(data.requests) ? data.requests : [];
-      if (latestId && incoming.length) {
-        const seen = new Set(incoming.map((r) => r.id));
-        state.summaries = [...incoming, ...state.summaries.filter((r) => !seen.has(r.id))].slice(
-          0,
-          MAX_CLIENT_SUMMARIES,
-        );
-      } else if (!latestId) {
-        state.summaries = incoming.slice(0, MAX_CLIENT_SUMMARIES);
-      }
-
-      const validIds = new Set(state.summaries.map((r) => r.id));
-      for (const cachedId of state.details.keys()) {
-        if (!validIds.has(cachedId)) state.details.delete(cachedId);
-      }
-      for (const explainKey of state.explains.keys()) {
-        const sep = explainKey.lastIndexOf(":");
-        const reqId = sep === -1 ? explainKey : explainKey.slice(0, sep);
-        if (!validIds.has(reqId)) state.explains.delete(explainKey);
-      }
-      for (const groupKey of state.expandedGroups) {
-        const sep = groupKey.lastIndexOf(":");
-        const reqId = sep === -1 ? groupKey : groupKey.slice(0, sep);
-        if (!validIds.has(reqId)) state.expandedGroups.delete(groupKey);
-      }
-
-      if (selectId && !state.pinned && validIds.has(selectId)) {
-        state.selectedId = selectId;
-      } else if (!state.selectedId || !validIds.has(state.selectedId)) {
-        state.selectedId = state.summaries[0]?.id || null;
-        state.pinned = false;
-      }
-    } catch {
-      // Ignore transient errors during dev restarts
-    } finally {
-      inFlight = false;
-      render();
-      if (hasQueued) {
-        const nextId = queuedId;
-        hasQueued = false;
-        queuedId = undefined;
-        refresh(nextId);
-      }
-    }
-  }
-
   function handleShortcut(e) {
     if (e.repeat || !e.altKey || !e.shiftKey || e.code !== "KeyL") return;
     const active = e.composedPath?.()[0] || document.activeElement;
@@ -4959,7 +4988,7 @@
           a.addEventListener("click", (ev) => ev.stopPropagation(), { once: true });
           a.click();
           a.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          setTimeout(() => URL.revokeObjectURL(url), OBJECT_URL_REVOKE_MS);
           flashButtonLabel(target, "Saved", "JSON");
         } else {
           await copyText(json);
@@ -5175,7 +5204,7 @@
           row.scrollIntoView({ block: "center" });
           row.focus({ preventScroll: true });
           row.classList.add("q-highlight");
-          setTimeout(() => row.classList.remove("q-highlight"), 1600);
+          setTimeout(() => row.classList.remove("q-highlight"), HIGHLIGHT_FLASH_MS);
         }
       }
       state.ensureQueryIdx = null;
@@ -5365,7 +5394,9 @@
   el.resizer.addEventListener("keydown", (e) => {
     if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
     e.preventDefault();
-    state.height = clampHeight(state.height + (e.key === "ArrowUp" ? 24 : -24));
+    state.height = clampHeight(
+      state.height + (e.key === "ArrowUp" ? RESIZER_KEY_STEP_PX : -RESIZER_KEY_STEP_PX),
+    );
     el.panel.style.height = `${state.height}px`;
     syncResizerAria();
     storage.set(STORAGE.height, String(Math.round(state.height)));
